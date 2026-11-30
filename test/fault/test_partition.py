@@ -101,11 +101,19 @@ class Partition(unittest.TestCase):
 
         for _ in range(10):
             leader = cfg.check_one_leader(3.0)
-            victim = random.choice([i for i in range(1, 6) if i != leader])
-            if victim in cfg.paused:
-                cfg.resume(victim)
-            else:
-                cfg.pause(victim)
+            # 5 节点 quorum=3：最多同时停 2 个，停满 3 个就是自己丢多数派，
+            # 后面必然选不出 leader（BUGLOG 10）。
+            if len(cfg.paused) >= 2:
+                cfg.resume(random.choice(sorted(cfg.paused)))
+                time.sleep(0.2)
+                self.track_terms(cfg.sample(), seen)
+                leader = cfg.check_one_leader(3.0)
+
+            choices = [i for i in range(1, 6)
+                       if i != leader and i not in cfg.paused]
+            if not choices:
+                continue
+            cfg.pause(random.choice(choices))
 
             time.sleep(0.2)
             self.track_terms(cfg.sample(), seen)
