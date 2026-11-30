@@ -24,6 +24,12 @@ ROUTER_PORT = int(os.environ.get("RAFT_PORT_BASE", "7000"))
 OPCODE_STATUS = 5
 OPCODE_PROPOSE = 6
 
+# router 控制帧（to=0 保留）
+OP_SET_IMPAIR = 0xF0
+OP_DISCONNECT = 0xF1
+OP_CONNECT = 0xF2
+OP_RESET = 0xF3
+
 
 class ClusterError(RuntimeError):
     pass
@@ -44,7 +50,9 @@ def wait_until(pred, timeout, step=0.05):
 
 def propose(port, data, timeout=1.0):
     """发一条 Propose。leader 不回包，发完就关。"""
-    body = struct.pack(">II", 0, 0) + bytes([OPCODE_PROPOSE]) + data.encode()
+    if isinstance(data, str):
+        data = data.encode()
+    body = struct.pack(">II", 0, 0) + bytes([OPCODE_PROPOSE]) + data
     with socket.create_connection((HOST, port), timeout=timeout) as s:
         s.sendall(struct.pack(">I", len(body)) + body)
 
@@ -80,6 +88,7 @@ class Cluster:
         self.procs = {}
         self.files = {}
         self.paused = set()
+        self.net_down = set()
         self.router = None
         self.router_file = None
         self.logdir = pathlib.Path(tempfile.mkdtemp(prefix="raftlab-"))
@@ -190,6 +199,39 @@ class Cluster:
         self._send(i, signal.SIGCONT)
         self.paused.discard(i)
 
+    # ---------- 网络故障（router 控制帧） ----------
+
+    def _control(self, op, body=b""):
+        """给 router 发一条控制帧，读到 ack 再返回。"""
+        payload = struct.pack(">II", 0, 0) + bytes([op]) + body
+        with socket.create_connection((HOST, ROUTER_PORT), timeout=1.0) as s:
+            s.settimeout(1.0)
+            s.sendall(struct.pack(">I", len(payload)) + payload)
+            try:
+                _recv_exact(s, 4)          # handler 已执行完才会回 4 字节 0
+            except (OSError, EOFError):
+                pass
+
+    def set_impairment(self, drop=0.0, delay_ms=0):
+        """drop 是 0..1 的浮点；router 里存 0..1000 的 permille。"""
+        if not 0.0 <= drop <= 1.0:
+            raise ValueError("drop 必须在 0..1")
+        self._control(OP_SET_IMPAIR,
+                      struct.pack(">II", int(round(drop * 1000)), int(delay_ms)))
+
+    def disconnect(self, i):
+        """真断网：router 双向丢该节点的所有节点间帧。进程仍然活着。"""
+        self._control(OP_DISCONNECT, struct.pack(">I", i))
+        self.net_down.add(i)
+
+    def connect(self, i):
+        self._control(OP_CONNECT, struct.pack(">I", i))
+        self.net_down.discard(i)
+
+    def reset_network(self):
+        self._control(OP_RESET)
+        self.net_down.clear()
+
     # ---------- 提案 / 进程级故障 ----------
 
     def propose(self, i, data):
@@ -210,6 +252,45 @@ class Cluster:
                 lambda: (self.status(i) or {}).get("last_log_index", -1) > before,
                 timeout):
             raise ClusterError("node %d 没接收提案 %r" % (i, data))
+
+    def start_entry(self, i, data, timeout=2.0):
+        """发一条提案并轮询确认它进了 Logs；返回 (index, term, ok)。"""
+        before = self.status(i)
+        if not before or before.get("role") != "leader":
+            return (0, 0, False)
+        base = before["last_log_index"]
+        self.propose(i, data)
+
+        def accepted():
+            st = self.status(i)
+            return (st is not None and st.get("role") == "leader"
+                    and st.get("last_log_index", -1) > base)
+
+        if not wait_until(accepted, timeout):
+            return (0, 0, False)
+        st = self.status(i) or {}
+        return (st.get("last_log_index", 0), st.get("last_log_term", 0), True)
+
+    def one(self, data, retries=8, timeout=3.0):
+        """官方 cfg.one 的简化版：找 leader、发提案、确认提交，失败重试。"""
+        if isinstance(data, str):
+            data = data.encode()
+        for _ in range(retries):
+            try:
+                lead = self.check_one_leader(timeout)
+            except AssertionError:
+                time.sleep(0.1)
+                continue
+            idx, _term, ok = self.start_entry(lead, data, timeout)
+            if ok and self.wait_committed(lead, idx, timeout):
+                return idx
+            time.sleep(0.1)
+        raise AssertionError("提案没提交: %r" % (data,))
+
+    def wait_committed(self, i, index, timeout=5.0):
+        return wait_until(
+            lambda: (self.status(i) or {}).get("commit_index", -1) >= index,
+            timeout)
 
     def log_path(self, i):
         return self.logdir / "data" / ("node%d" % i) / "raftlog"
@@ -248,7 +329,8 @@ class Cluster:
         while time.time() < deadline:
             state = self.sample()
             leaders = {i: s for i, s in state.items()
-                       if s and s.get("role") == "leader"}
+                       if s and i not in self.net_down
+                       and s.get("role") == "leader"}
             by_term = {}
             for i, s in leaders.items():
                 by_term.setdefault(s["term"], []).append(i)
@@ -276,7 +358,8 @@ class Cluster:
         while time.time() < deadline:
             state = self.sample()
             leaders = [i for i, s in state.items()
-                       if s and s.get("role") == "leader"]
+                       if s and i not in self.net_down
+                       and s.get("role") == "leader"]
             if leaders:
                 raise AssertionError(
                     "可达节点里不该有 leader，却有 %s, state=%s, logs=%s"

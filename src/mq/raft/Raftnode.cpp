@@ -241,8 +241,11 @@ void raftnode::on_message(const inboundmsg& n){
    if(const auto* v=std::get_if<Requestvote>(&n.msg)){
     Requestvotereply m{};
     if(v->term>term){
-    if(v->last_Logindex>=Logs.size()-1){
-    becomefloower(v->term); m.vote=true;
+    becomefloower(v->term);
+    if(v->last_Logterm > Logs.back().term||
+    (v->last_Logterm == Logs.back().term &&
+     v->last_Logindex >= Logs.size()-1)) {
+     m.vote=true;
     votefor=n.from;
     m.term=term;
     save_haedstate();
@@ -257,12 +260,13 @@ void raftnode::on_message(const inboundmsg& n){
             votefor=n.from;
             save_haedstate();
          } 
-    if(v->last_Logterm>=Logs.back().term&&votefor==-1){
-        if(v->last_Logindex>=Logs.size()-1){
+    if(votefor == -1 &&
+    ((v->last_Logterm > Logs.back().term) ||
+     (v->last_Logterm == Logs.back().term &&
+      v->last_Logindex >= Logs.size()-1))) {
             m.vote=true; 
             votefor=n.from;
             save_haedstate();
-        }
     }
     m.term=term;
     }

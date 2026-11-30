@@ -117,6 +117,28 @@
 
 ---
 
+## 11. RequestVote 高 term 不更新——隔离旧 leader 与新 leader 互相拒绝，选举死锁 【已修，见本轮提交】
+
+- **是什么**：RequestVote 收到更高 term 时，只有 candidate 的 `last_Logindex >= 本地最后 index` 才 `becomefloower`；日志更短就拒绝投票，**同时也不更新自己的 term**。结果“高 term 短日志”节点和“低 term 长日志”节点互相拒绝，谁都拿不到多数。
+- **在哪**：`src/mq/raft/Raftnode.cpp` `on_message` 的 `Requestvote` 分支。
+- **谁碰**：3C `test_figure8_unreliable_3c` / `test_reliable_churn_3c`。失败态：`node1 candidate term=21 index=5`、`node2 leader term=2 index=7`（被隔离）、`node3 candidate term=20 index=7`，15s 内无唯一 leader。
+- **为什么**：标准 Raft 要求“更高 term 先更新 term、退位，再判断日志新旧”；原实现把两步绑在一起。隔离节点持续超时、term 一路涨，但日志更短；重连后形成 term/日志双分叉，两边各一票。
+- **怎么修**：高 term 先无条件 `becomefloower(v->term)`，再按 `(lastLogTerm, lastLogIndex)` 字典序决定是否投票；同 term 分支也统一成字典序。
+- **怎么验**：3 条新用例各 3 次、全量 8/8、8×10 soak、旧套件 50/50。
+- **教训**：选举正确性不只看“日志够不够新”，更高 term 必须先传播；liveness bug 在稳定网络、日志同构时会被掩盖，churn/分区才会暴露。
+
+## 12. 同 term 投票条件的 && / || 优先级——一任期两票 【已修，见本轮提交】
+
+- **是什么**：写成 `if (A || (B && C) && votefor == -1)`，实际等价于 `A || ((B && C) && votefor == -1)`；当 `A`（candidate 的 lastLogTerm 更高）成立时，**绕过 `votefor == -1`**，同一 term 可以投给第二个 candidate。
+- **在哪**：`src/mq/raft/Raftnode.cpp` `Requestvote` 的同 term 分支。
+- **谁碰**：churn / 分区下同 term 多个 candidate。3 节点里可能两个 candidate 各拿 2 票，出现同 term 两个 leader。
+- **为什么**：C++ 中 `&&` 优先级高于 `||`；意图是 `(votefor == -1) && (A || (B && C))`，实际分组不同。
+- **怎么修**：外层先判 `votefor == -1 &&`，或用 `up_to_date` 变量把字典序比较算清楚再与投票条件组合。
+- **怎么验**：编译 + 全量 8×10 + 旧套件 ×10；代码审查确认括号分组。
+- **教训**：布尔表达式混用 `&&`/`||` 时先算子条件再组合；投票规则宁可不投，不能多投。
+
+---
+
 ## 附录：验收守则（环境坑，非代码 BUG）
 
 - **PowerShell→ssh 引号坑**：远端命令含 `()`、`|`、`"` 必炸；一律走"本地写脚本文件 → scp → bash 执行"。
