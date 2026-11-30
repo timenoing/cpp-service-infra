@@ -9,3 +9,5 @@ core.*
 .cache/
 9.2main.cpp
 raft_node
+__pycache__/
+*.pyc

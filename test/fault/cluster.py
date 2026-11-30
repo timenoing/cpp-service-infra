@@ -9,6 +9,7 @@ import atexit
 import json
 import os
 import pathlib
+import shutil
 import signal
 import socket
 import struct
@@ -21,6 +22,10 @@ BIN = ROOT / "bin"
 HOST = "127.0.0.1"
 # 并行 soak 时每个 worker 用不同的基址；单跑默认仍是 7000。
 ROUTER_PORT = int(os.environ.get("RAFT_PORT_BASE", "7000"))
+# 临时数据/日志根目录：默认系统临时目录；跑完自动删。
+# RAFT_TMP_DIR 指定根目录（soak 每个任务一个），RAFT_KEEP_LOGS=1 保留现场。
+TMP_ROOT = os.environ.get("RAFT_TMP_DIR") or None
+KEEP_LOGS = os.environ.get("RAFT_KEEP_LOGS") == "1"
 OPCODE_STATUS = 5
 OPCODE_PROPOSE = 6
 
@@ -91,7 +96,8 @@ class Cluster:
         self.net_down = set()
         self.router = None
         self.router_file = None
-        self.logdir = pathlib.Path(tempfile.mkdtemp(prefix="raftlab-"))
+        self.logdir = pathlib.Path(
+            tempfile.mkdtemp(prefix="raftlab-", dir=TMP_ROOT))
         self.env = dict(os.environ, RAFT_DATA_DIR=str(self.logdir / "data"))
         self._closed = False
         atexit.register(self.stop)
@@ -172,6 +178,10 @@ class Cluster:
         self.paused.clear()
         self.router = None
         self.router_file = None
+
+        # 不保留现场就删掉临时目录，否则每跑一个用例都留一份日志。
+        if not KEEP_LOGS:
+            shutil.rmtree(self.logdir, ignore_errors=True)
 
     def logs(self):
         return str(self.logdir)

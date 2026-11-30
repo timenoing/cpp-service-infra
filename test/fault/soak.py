@@ -13,6 +13,7 @@ import argparse
 import os
 import pathlib
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,15 +23,31 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 
 def run_one(test, seq, base, outdir):
-    env = dict(os.environ, RAFT_PORT_BASE=str(base))
+    # 每个任务一个独立临时根：通过就删，失败留现场。
+    workdir = outdir / ("work_%s_%03d_base%d" % (test, seq, base))
+    workdir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, RAFT_PORT_BASE=str(base),
+               RAFT_TMP_DIR=str(workdir), RAFT_KEEP_LOGS="1")
     proc = subprocess.run(
         [sys.executable, "-m", "unittest", test],
         cwd=str(HERE), env=env, capture_output=True, text=True)
     text = proc.stdout + proc.stderr
     log = outdir / ("%s_%03d_base%d.log" % (test, seq, base))
     log.write_text(text, encoding="utf-8")
+    if proc.returncode == 0:
+        shutil.rmtree(workdir, ignore_errors=True)
     return {"test": test, "seq": seq, "base": base,
-            "rc": proc.returncode, "log": log, "text": text}
+            "rc": proc.returncode, "log": log, "text": text,
+            "workdir": workdir}
+
+
+def prune_old_runs(keep=3):
+    """只留最近 keep 个 raft-soak-* 日志目录，避免 /tmp 越堆越多。"""
+    root = pathlib.Path(tempfile.gettempdir())
+    runs = [p for p in root.glob("raft-soak-*") if p.is_dir()]
+    runs.sort(key=lambda p: p.stat().st_mtime)
+    for p in runs[:-keep]:
+        shutil.rmtree(p, ignore_errors=True)
 
 
 def main():
@@ -44,6 +61,7 @@ def main():
     ap.add_argument("--spacing", type=int, default=20)
     args = ap.parse_args()
 
+    prune_old_runs()
     outdir = pathlib.Path(tempfile.mkdtemp(prefix="raft-soak-"))
     print("logs: %s" % outdir, flush=True)
 
@@ -74,7 +92,11 @@ def main():
     for r in bad:
         print("\n===== %s #%d failed (%s) ====="
               % (r["test"], r["seq"], r["log"]))
+        print("cluster logs: %s" % r["workdir"])
         print("\n".join(r["text"].splitlines()[-25:]))
+    if not bad:
+        shutil.rmtree(outdir, ignore_errors=True)
+        print("全部通过，临时日志已清理。")
     return 1 if bad else 0
 
 

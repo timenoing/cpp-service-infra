@@ -137,6 +137,22 @@
 - **怎么验**：编译 + 全量 8×10 + 旧套件 ×10；代码审查确认括号分组。
 - **教训**：布尔表达式混用 `&&`/`||` 时先算子条件再组合；投票规则宁可不投，不能多投。
 
+## 13. 宿主机磁盘写满——vmdk 写入失败、VM 假死、git 松散对象截断 【环境事故，已恢复】
+
+- **是什么**：Windows 宿主机 `E:` 盘 400GB 用满、剩余 0 字节，VMware 报 `对文件 E:\ubuntu\Ubuntu 64 位-000001-s001.vmdk 的操作失败（磁盘空间不足）`，VM 随即 ping 100% 丢包、SSH 超时；恢复后 `git push` 报 `remote: fatal: early EOF` + `松散对象…已损坏`，`git fsck` 列出 8 个 0 字节 blob。
+- **在哪**：宿主机 `E:\`（VM 目录 `E:\ubantu`）；VM 内 `.git/objects`。
+- **谁碰**：连续多轮 soak（`test3c_lab` 8×10、旧套件 50 次、各用例 churn 重复跑）之后。VM 内 `/tmp` 只剩 108K，**不是 VM 内部满**，是宿主机虚拟磁盘文件写不进去。
+- **为什么**：
+  1. soak 每个用例新建一个 `Cluster`，`Cluster.stop()` 只杀进程不删 `logdir`；`soak.py` 也不删自己的输出目录，`/tmp/raftlab-*` / `raft-soak-*` 无限累积（实测 257 个）。
+  2. 宿主机 `E:` 满后 VMware 无法扩展快照增量盘，guest 写入失败 → 文件系统报错、kernel 卡在 IO，SSH 无响应。
+  3. 同一时刻 git 正在写 object，写到一半无空间，产生 0 字节松散对象；提交看似成功，push 时才暴露。
+- **怎么修**：
+  - `Cluster.stop()` 末尾 `shutil.rmtree(self.logdir)`，新增 `RAFT_KEEP_LOGS=1` 保留现场；`Cluster` 支持 `RAFT_TMP_DIR` 指定临时根。
+  - `soak.py` 每个任务独立 `work_<test>_<seq>/`，通过即删、失败保留并打印路径；启动时只保留最近 3 个 `raft-soak-*`；全绿后删掉整轮输出目录。
+  - git 修复：`git reset --mixed HEAD~1` → 删 0 字节对象 → 从工作区重新 `git add` 生成 blob → 重新提交推送。
+- **怎么验**：单跑全量 8/8 后 `find /tmp -name 'raftlab-*' | wc -l` = 0；`soak.py --count 2` 输出"全部通过，临时日志已清理"且无残留；故意传错模块名确认失败目录被保留。
+- **教训**：测试支架必须自己回收临时目录，别指望 `/tmp` 或重启；虚拟磁盘所在分区要留足余量（快照合并/增盘需要额外空间）；磁盘满时最先坏的是正在写的 git 对象，push 前先 `git fsck`。
+
 ---
 
 ## 附录：验收守则（环境坑，非代码 BUG）
