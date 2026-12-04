@@ -176,15 +176,6 @@ bool raftnode::save_haedstate(){
     else{hs_slot_=0; }
     return true;
 }
-uint64_t  raftnode::cut(std::vector<Log>& Logs,uint32_t term){
-  auto it = std::lower_bound(Logs.begin(), Logs.end(), term, 
-        [](const Log& l, uint32_t t) {
-            return l.term < t; 
-        });
-        Logs.erase(it,Logs.end());
-        size_t index = std::distance(Logs.begin(), it);
-        return Logs[index-1].term;
-}
 void raftnode::becomefloower(uint32_t term_){
     if (term_ < term) return;
     status="floower";
@@ -294,13 +285,17 @@ void raftnode::on_message(const inboundmsg& n){
      }
     if(v->leader_term>=term){becomefloower(v->leader_term); }
     if(v->preLogindex<Logs.size()-1&&v->leader_term==term){
-        Logs.resize(v->preLogindex+1);
-        log_offset.resize(v->preLogindex+1);
-        cut_log(log_offset[v->preLogindex]); //这是唯一截断路径，冲突日志和过长都在这截断，其他情况都不需要截断
-        if(fsync_idx>v->preLogindex){fsync_idx=v->preLogindex; }
-        m.follower_len=Logs.size(); 
-        m.xterm=Logs.back().term; 
+        uint64_t keep=v->preLogindex;
+        if(keep<commit_idx){ keep=commit_idx; }
+        if(keep>=Logs.size()){ fatal_stop("truncate beyond log"); }
+        Logs.resize(keep+1);
+        log_offset.resize(Logs.size());
+        cut_log(log_offset.back());
+        if(fsync_idx>=Logs.size()){fsync_idx=Logs.size()-1; }
+        m.follower_len=Logs.size();
+        m.xterm=Logs.back().term;
         m.xindex=Logs.size()-1;
+        m.term=term;
         rpc(n.from, m);
         return; }
     if(v->preLogindex==Logs.size()-1&&v->leader_term==term){
@@ -314,18 +309,21 @@ void raftnode::on_message(const inboundmsg& n){
             m.success=true; 
             m.follower_len=Logs.size();
             m.xindex=Logs.size()-1;           
-            m.term=Logs.back().term;
+            m.term=term;
             rpc(n.from, m); 
             return;
          }
         else{
-        m.term = cut(Logs, Logs.back().term);
+        if(v->preLogindex==0||v->preLogindex<=commit_idx){ fatal_stop("conflict below commit"); }
+        uint64_t keep=v->preLogindex-1;
+        Logs.resize(keep+1);
         log_offset.resize(Logs.size());
-        cut_log(log_offset.back());  
-        if (fsync_idx > Logs.size() - 1) fsync_idx = Logs.size() - 1;
-         m.xindex=Logs.size()-1; m.follower_len=Logs.size();
-         rpc(n.from, m);
-         return;
+        cut_log(log_offset.back());
+        if(fsync_idx>=Logs.size()){fsync_idx=Logs.size()-1; }
+        m.term=term;
+        m.xindex=Logs.size()-1; m.follower_len=Logs.size();
+        rpc(n.from, m);
+        return;
         }
      }
      if(v->preLogindex>Logs.size()-1&&v->leader_term==term){m.xindex=-1; 

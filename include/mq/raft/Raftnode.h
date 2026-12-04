@@ -79,7 +79,6 @@ class raftnode{
       std::vector<uint64_t> prterm;
       std::vector<Log> Logs;
       inboundmsg box;
-      uint64_t cut(std::vector<Log>& logs,uint32_t term);
       Raft_inbox inbox;
       Epoll epoll_;
       std::unique_ptr<PeerSender> router_;
