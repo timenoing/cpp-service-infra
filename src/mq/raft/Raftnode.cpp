@@ -11,7 +11,6 @@ raftnode::~raftnode(){
 }
 void raftnode::stop(){
     kill=true;
-    if(worker_.joinable()) worker_.join();
     if(raft.joinable())   raft.join();
     inbox.close();
 }
@@ -32,6 +31,7 @@ bool raftnode::recover(){
         votefor=-1; 
         if(!save_haedstate()){return false; }
     }
+     apply_committed();
      return true;
 }
 bool raftnode::recover_headstate(){
@@ -310,6 +310,7 @@ void raftnode::on_message(const inboundmsg& n){
                 std::make_move_iterator(v->entries.end()));//唯一增加日志路径
             flush_logs();
             }
+            advance_commit(v->leader_commit);
             m.success=true; 
             m.follower_len=Logs.size();
             m.xindex=Logs.size()-1;           
@@ -350,12 +351,12 @@ void raftnode::on_message(const inboundmsg& n){
      auto it=sort.begin();
      std::advance(it, peers/2);
      auto mid=*it;
+      if(mid>=Logs.size()) return;
      if(commit_idx<mid&&term==Logs[mid].term){
         commit_idx=mid;
-        cv_.notify_one();
+        if(!save_haedstate()){fatal_stop("persist commit"); }
+        apply_committed();
      }
-     preLogindex[n.from]=Logs.size()-1;
-     prterm[n.from]=Logs.back().term;
      }else {
         if(v->xindex==-1){
             preLogindex[n.from]=v->follower_len-1;
@@ -450,23 +451,7 @@ void raftnode::raft_killed(){
     kill=true;
     peers=-1;
 }
-void raftnode::worker_apply(){
-    
-    while(1){
-    {
-    std::unique_lock<std::mutex> lock(mu_);
-    cv_.wait_for(lock, std::chrono::microseconds(1000),[this](){
-      return kill;
-    });
-    }
-    if(kill){ return;}
-    if(apply_idx<commit_idx){
-    while(apply_idx<commit_idx){
-        
-    }
-    }
-    }
-}
+
 bool raftnode::start(const raftconfig& config){
     Logs.push_back( Log{});
     me=config.me;
@@ -488,11 +473,6 @@ bool raftnode::start(const raftconfig& config){
         return {};
     });
     if(!recover()){return false;}
-   try {
-   worker_=std::thread(&raftnode::worker_apply,this);
-   } catch (...) {
-   return false;
-   }
     try {
     raft=std::thread ([&]{
     this->ticker();
@@ -581,4 +561,21 @@ bool raftnode::cut_log(uint64_t end){
                  (unsigned long long)me, what, errno);
     kill = true;
     std::_Exit(2);
+}
+void raftnode::apply_committed(){
+    uint64_t targrt=commit_idx;
+    while(apply_idx<targrt){
+        uint64_t next=apply_idx+1;
+        if(next>=Logs.size()) break;
+        if(apply_cb) apply_cb(next, Logs[next].term, Logs[next].msg);
+        apply_idx = next;                  
+    }
+}
+void raftnode::advance_commit(uint64_t new_commit){
+    uint64_t last=Logs.size()-1;
+    if(new_commit>last) new_commit=last;
+    if(new_commit<=commit_idx) return;
+    commit_idx=new_commit;
+    if(!save_haedstate()) {fatal_stop("persist commit"); }
+    apply_committed();
 }

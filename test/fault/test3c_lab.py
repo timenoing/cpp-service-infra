@@ -271,6 +271,24 @@ class Lab3C(unittest.TestCase):
         entries = self.final_sync()
         self.assert_committed(entries)
 
+    def test_follower_commit_and_apply(self):
+        """leader 写 10 条，三个节点 commit/apply 都要追平。"""
+        lead = self.c.check_one_leader(3.0)
+        base = (self.c.status(lead) or {}).get("commit_index", 0)
+        for i in range(10):
+            self.c.one("fc-%d" % i)
+
+        def synced():
+            st = self.c.sample()
+            return all(
+                (s or {}).get("commit_index", -1) >= base + 10 and
+                (s or {}).get("apply_index", -1) >= base + 10
+                for s in st.values()
+            )
+
+        self.assertTrue(wait_until(synced, 5.0),
+                        "follower 未追平: %s" % self.c.sample())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

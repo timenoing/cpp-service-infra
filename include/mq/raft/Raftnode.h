@@ -35,14 +35,14 @@ class raftnode{
       void ticker();
       void select();
       void heartbeating();
-      void worker_acqire();
       void becomeleader();
       void becomecandidate();
       void becomefloower(uint32_t term);
       void on_message(const inboundmsg& m);
+      void apply_committed();
+      void advance_commit(uint64_t new_commit);     
       std::string status_json();
       void raft_killed();
-      void worker_apply();
       bool raft_kiii();
       bool rpc(uint32_t to, const rcp& msg);
       void stop();
@@ -50,11 +50,15 @@ class raftnode{
       std::string make_frame(uint64_t i,const Log& l);
       bool flush_logs();
       bool cut_log(uint64_t end);
+      void set_apply(std::function<void(uint64_t, uint64_t, const std::string&)> cb) {
+      apply_cb = std::move(cb);
+      }
       private:
+      std::atomic<uint64_t> apply_idx{0};
+      std::function<void(uint64_t index, uint64_t term, const std::string& payload)> apply_cb;
       std::vector<uint64_t> log_offset;
       uint64_t log_end=16;
       uint64_t fsync_idx=0;
-      std::thread worker_;
       std::thread raft;
       mlog::io::File_io& io_;
       int fd_=-1;
@@ -65,12 +69,9 @@ class raftnode{
       uint64_t peers=0;
       uint32_t term=0;
       uint64_t me=0;
-      uint64_t commit_idx=0;
+      std::atomic<uint64_t> commit_idx=0;
       std::vector<uint64_t> commit_idx_team;
-      uint64_t apply_idx=0;
       std::string status="floower";
-      std::mutex mu_;
-      std::condition_variable cv_;
       std::vector<Log> entries{};
       uint64_t votefor=-1;
       int votecount=0;
