@@ -268,6 +268,10 @@ void raftnode::becomecandidate(){
 void raftnode::becomeleader(){
     std::fprintf(stderr, "node %llu leader term %llu\n",
              (unsigned long long)me, (unsigned long long)term);
+    RT("becomeleader node=%llu term=%llu votecount=%d last=(%llu,%llu) Logs=%zu\n",
+       (unsigned long long)me, (unsigned long long)term, votecount,
+       (unsigned long long)(Logs.size()-1), (unsigned long long)Logs.back().term,
+       Logs.size());
     status="leader";
     votecount=0;
     for(int i=0;i<=peers;i++){
@@ -314,6 +318,9 @@ std::string raftnode::status_json(){
     return out;
 }
 void raftnode::on_message(const inboundmsg& n){
+   if(log_fd_ >= 0){
+       RCHECK(log_offset.size()==Logs.size(), "on_message log_offset desync");
+   }
    if(const auto* v=std::get_if<Requestvote>(&n.msg)){
     Requestvotereply m{};
     if(v->term>term){
@@ -350,7 +357,19 @@ void raftnode::on_message(const inboundmsg& n){
         m.vote=false; 
         m.term=term; }
     rpc(n.from,m);
+    RT("vote-req node=%llu from=%u req_term=%llu my_term=%llu my_last=(%llu,%llu) "
+       "cand_last=(%llu,%llu) granted=%d votefor=%lld\n",
+       (unsigned long long)me, (unsigned)n.from,
+       (unsigned long long)v->term, (unsigned long long)term,
+       (unsigned long long)(Logs.size()-1), (unsigned long long)Logs.back().term,
+       (unsigned long long)v->last_Logindex, (unsigned long long)v->last_Logterm,
+       (int)m.vote, (long long)votefor);
    } if(const auto* v=std::get_if<Requestvotereply>(&n.msg)){
+    RT("vote-reply node=%llu from=%u reply_term=%llu my_term=%llu vote=%d "
+       "stale=%d votecount=%d\n",
+       (unsigned long long)me, (unsigned)n.from,
+       (unsigned long long)v->term, (unsigned long long)term,
+       (int)v->vote, (int)(v->term != term), votecount);
     if(v->term>term){
         becomefloower(v->term);
          return;}
@@ -692,6 +711,7 @@ bool raftnode::flush_logs(){
     RT("flush enter node=%llu Logs=%zu offs=%zu fsync=%llu log_end=%llu\n",
        (unsigned long long)me, Logs.size(), log_offset.size(),
        (unsigned long long)fsync_idx, (unsigned long long)log_end);
+    RCHECK(log_end >= 16, "flush offset below header");
     if (log_fd_ < 0) {
     for (uint64_t i = fsync_idx + 1; i < Logs.size(); ++i) {
         log_end += 4 + 20 + Logs[i].msg.size();
@@ -755,6 +775,11 @@ bool raftnode::cut_log(uint64_t end){
         struct stat st2;
         if(io_.fstat(log_fd_, &st2)==0){
             RCHECK((uint64_t)st2.st_size==end, "cut_log size mismatch");
+        }
+        uint8_t magic[4]{};
+        if(io_.pread(log_fd_, magic, 4, 0)==4){
+            RCHECK(read_u32_be(magic)==RAFT_LOG_MAGIC,
+                   "raftlog header lost after cut");
         }
     }
     return true;
