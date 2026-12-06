@@ -8,7 +8,10 @@
 // usage: raft_node <id> [nodes]
 //   id    1..nodes
 //   nodes 集群节点总数，省略时按 3 处理
-// 环境变量 RAFT_DATA_DIR 非空时启用落盘：<dir>/node<id>/{hardstate,raftlog}
+// 环境变量：
+//   RAFT_MODE=direct|router   默认 direct
+//   RAFT_PORT_BASE=7000      节点端口 = base + id；router 端口 = base
+//   RAFT_DATA_DIR 非空时启用落盘：<dir>/node<id>/{hardstate,raftlog}
 int main(int argc, char** argv) {
   if (argc < 2) return 1;
   const uint32_t me = static_cast<uint32_t>(std::stoul(argv[1]));
@@ -16,7 +19,6 @@ int main(int argc, char** argv) {
       argc >= 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : 3;
   if (me < 1 || me > nodes) return 1;
 
-  // 端口基址可配，便于多核并行跑多套集群（默认仍是 7000）。
   const char* base_env = std::getenv("RAFT_PORT_BASE");
   const uint32_t port_base =
       (base_env != nullptr && *base_env != '\0')
@@ -28,11 +30,34 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  const char* mode_env = std::getenv("RAFT_MODE");
+  const std::string mode =
+      (mode_env != nullptr && *mode_env != '\0') ? mode_env : "direct";
+
   raftconfig cfg;
   cfg.me = me;
-  cfg.listen_port = static_cast<uint16_t>(port_base + me);  // base+1 / base+2 / ...
-  cfg.router_ip = "127.0.0.1";
-  cfg.router_port = static_cast<uint16_t>(port_base);
+  cfg.listen_port = static_cast<uint16_t>(port_base + me);
+  if (mode == "direct") {
+    cfg.mode = TransportMode::Direct;
+    const char* bind_env = std::getenv("RAFT_BIND_IP");
+    cfg.bind_ip = (bind_env != nullptr && *bind_env != '\0')
+                      ? std::string(bind_env)
+                      : std::string("127.0.0.") + std::to_string(me);
+    for (uint32_t i = 1; i <= nodes; ++i) {
+      if (i == me) continue;
+      cfg.peers.push_back(peerSenderconfig{
+          i, static_cast<uint16_t>(port_base + i),
+          std::string("127.0.0.") + std::to_string(i)});
+    }
+  } else if (mode == "router") {
+    cfg.mode = TransportMode::Router;
+    cfg.bind_ip = "127.0.0.1";
+    cfg.router_ip = "127.0.0.1";
+    cfg.router_port = static_cast<uint16_t>(port_base);
+  } else {
+    std::fprintf(stderr, "node %u: bad RAFT_MODE=%s\n", me, mode.c_str());
+    return 2;
+  }
 
   std::string head_path;
   std::string log_path;

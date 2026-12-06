@@ -96,6 +96,7 @@ add_executable(raft_node
     main.cpp
     src/mq/raft/Raftnode.cpp
     src/mq/raft/raft_inbox.cpp
+    src/mq/raft/raft_transport.cpp
     src/mq/raft/peer_sender.cpp
     src/Message.cpp
     src/Epoll.cpp

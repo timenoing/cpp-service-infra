@@ -11,12 +11,15 @@
     - 没有 Propose 回执，start() 用 status 轮询判断是否进日志。
 """
 
+import os
 import random
 import time
 import unittest
 
 from cluster import Cluster, wait_until
 from raftlog import read_log, wait_log
+
+DIRECT_MODE = os.environ.get("RAFT_MODE", "router") == "direct"
 
 
 class Lab3C(unittest.TestCase):
@@ -135,6 +138,7 @@ class Lab3C(unittest.TestCase):
         self.assert_prefix(entries, ["r%d" % k for k in range(10)], 10)
         self.assertIn(b"r10", self.msgs(entries))
 
+    @unittest.skipIf(DIRECT_MODE, "direct 模式暂不支持概率丢包/延迟")
     def test_unreliable_agree(self):
         self.c.set_impairment(drop=0.15, delay_ms=20)
         try:
@@ -185,6 +189,7 @@ class Lab3C(unittest.TestCase):
         self.assertNotIn(b"stale0", msgs, "旧 leader 的未提交尾巴没截掉")
         self.assertNotIn(b"stale1", msgs, "旧 leader 的未提交尾巴没截掉")
 
+    @unittest.skipIf(DIRECT_MODE, "direct 模式暂不支持概率丢包/延迟")
     def test_figure8_unreliable_3c(self):
         self.c.set_impairment(drop=0.10, delay_ms=20)
         try:
@@ -242,6 +247,7 @@ class Lab3C(unittest.TestCase):
         entries = self.final_sync()
         self.assert_committed(entries)
 
+    @unittest.skipIf(DIRECT_MODE, "direct 模式暂不支持概率丢包/延迟")
     def test_unreliable_churn_3c(self):
         self.c.set_impairment(drop=0.12, delay_ms=20)
         try:

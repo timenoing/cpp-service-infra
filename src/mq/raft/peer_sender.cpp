@@ -23,8 +23,10 @@ bool read_be32(const unsigned char* p, uint32_t& v) {
   return true;
 }
 }  // namespace
-PeerSender::PeerSender(uint32_t self_id, std::string peer_ip, uint16_t peer_port)
-    : self_id_(self_id), peer_ip_(std::move(peer_ip)), peer_port_(peer_port) {}
+PeerSender::PeerSender(uint32_t self_id, std::string peer_ip, uint16_t peer_port,
+                       std::string local_ip)
+    : self_id_(self_id), peer_ip_(std::move(peer_ip)), peer_port_(peer_port),
+      local_ip_(std::move(local_ip)) {}
 PeerSender::~PeerSender() { stop(); }
 
 bool PeerSender::start() {
@@ -41,26 +43,44 @@ bool PeerSender::start() {
 }
 
 bool PeerSender::try_send(uint32_t to,const rcp& msg) {
+  return try_send_status(to, msg) == SendStatus::Ok;
+}
+
+PeerSender::SendStatus PeerSender::try_send_status(uint32_t to,
+                                                   const rcp& msg) {
   {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (!started_ || stopping_) return false;
+    if (!started_ || stopping_) return SendStatus::Closed;
   }
   std::string payload;
-  if (!raft_encode(to,self_id_, payload, msg)) return false;
+  if (!raft_encode(to,self_id_, payload, msg)) return SendStatus::Closed;
   std::string frame = net::encode(payload);
   bool was_empty = false;
   {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (stopping_) return false;
-    if (queue_.size() >= kMaxTasks) return false;
-    if (queued_bytes_ + frame.size() > kMaxBytes) return false;
+    if (stopping_) return SendStatus::Closed;
+    if (queue_.size() >= kMaxTasks ||
+        queued_bytes_ + frame.size() > kMaxBytes) {
+      send_full_.fetch_add(1, std::memory_order_relaxed);
+      return SendStatus::Full;
+    }
 
     was_empty = queue_.empty();
     queued_bytes_ += frame.size();
     queue_.push_back(std::move(frame));
   }
   if (was_empty) cv_.notify_one();
-  return true;
+  return SendStatus::Ok;
+}
+
+bool PeerSender::connected() {
+  std::lock_guard<std::mutex> lk(fd_mtx_);
+  return fd_ >= 0;
+}
+
+std::size_t PeerSender::queue_depth() {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return queue_.size();
 }
 void PeerSender::stop() {
   {
@@ -87,38 +107,91 @@ bool PeerSender::stopping_requested() {
 
 void PeerSender::workloop() {
   std::size_t backoff_ms = kBackoffStartMs;
+  std::string pending;
+  bool has_pending = false;
+  int ack_timeouts = 0;
 
-  while(1) {
-    std::string frame;
-    {
+  while (1) {
+    if (!has_pending) {
       std::unique_lock<std::mutex> lk(mtx_);
       cv_.wait(lk, [this] { return stopping_ || !queue_.empty(); });
       if (stopping_) return;
-      frame = std::move(queue_.front());
+      pending = std::move(queue_.front());
       queue_.pop_front();
-      queued_bytes_ -= frame.size();
+      queued_bytes_ -= pending.size();
+      has_pending = true;
+      ack_timeouts = 0;
     }
 
     if (fd_ < 0 && !connect_peer()) {
+      // pending 保留；重连成功后整帧重发
       if (!wait_backoff(backoff_ms)) return;
       backoff_ms = std::min(backoff_ms * 2, kBackoffMaxMs);
       continue;
     }
 
-    if (!send_all(frame) || !read_ack()) {
+    SendResult sr = send_all(pending);
+    if (sr == SendResult::Timeout) {
+      // 可能只发出了半帧，连接已不可继续；保留 pending，重连后整帧重发
+      close_fd();
+      if (!wait_backoff(backoff_ms)) return;
+      backoff_ms = std::min(backoff_ms * 2, kBackoffMaxMs);
+      continue;
+    }
+    if (sr == SendResult::Closed) {
       close_fd();
       if (!wait_backoff(backoff_ms)) return;
       backoff_ms = std::min(backoff_ms * 2, kBackoffMaxMs);
       continue;
     }
 
-    backoff_ms = kBackoffStartMs;
+    AckResult ar = read_ack();
+    if (ar == AckResult::Ok) {
+      pending.clear();
+      has_pending = false;
+      ack_timeouts = 0;
+      backoff_ms = kBackoffStartMs;
+      continue;
+    }
+    if (ar == AckResult::Timeout) {
+      // 帧已经完整发出，只是 ack 没回来；先不 close，重发同一帧。
+      // Raft 的 AppendEntries 对重复帧是幂等的，重发比整条连接风暴安全。
+      ack_timeouts++;
+      if (ack_timeouts <= 3) {
+        if (!wait_backoff(10)) return;
+        continue;
+      }
+      // 连续多次 ack 超时，才认为连接真的坏了
+      close_fd();
+      ack_timeouts = 0;
+      if (!wait_backoff(backoff_ms)) return;
+      backoff_ms = std::min(backoff_ms * 2, kBackoffMaxMs);
+      continue;
+    }
+
+    // Closed / reset / protocol error
+    close_fd();
+    if (!wait_backoff(backoff_ms)) return;
+    backoff_ms = std::min(backoff_ms * 2, kBackoffMaxMs);
   }
 }
 
 bool PeerSender::connect_peer() {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) return false;
+
+  if (!local_ip_.empty()) {
+    struct sockaddr_in local;
+    std::memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_port = 0;
+    if (::inet_pton(AF_INET, local_ip_.c_str(), &local.sin_addr) != 1 ||
+        ::bind(fd, reinterpret_cast<struct sockaddr*>(&local),
+               sizeof(local)) < 0) {
+      ::close(fd);
+      return false;
+    }
+  }
 
   int flags = ::fcntl(fd, F_GETFL, 0);
   if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
@@ -220,7 +293,7 @@ void PeerSender::close_fd() {
   }
 }
 
-bool PeerSender::send_all(const std::string& frame) {
+PeerSender::SendResult PeerSender::send_all(const std::string& frame) {
   std::size_t off = 0;
   while (off < frame.size()) {
     const ssize_t n =
@@ -230,12 +303,15 @@ bool PeerSender::send_all(const std::string& frame) {
       continue;
     }
     if (n < 0 && errno == EINTR) continue;
-    return false;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return SendResult::Timeout;
+    }
+    return SendResult::Closed;
   }
-  return true;
+  return SendResult::Ok;
 }
 
-bool PeerSender::read_ack() {
+PeerSender::AckResult PeerSender::read_ack() {
   unsigned char buf[4];
   std::size_t got = 0;
   while (got < 4) {
@@ -244,14 +320,17 @@ bool PeerSender::read_ack() {
       got += static_cast<std::size_t>(n);
       continue;
     }
-    if (n == 0) return false;
+    if (n == 0) return AckResult::Closed;
     if (errno == EINTR) continue;
-    return false;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      return AckResult::Timeout;
+    }
+    return AckResult::Closed;
   }
 
   uint32_t ack = 0;
   read_be32(buf, ack);
-  return ack == 0;
+  return ack == 0 ? AckResult::Ok : AckResult::Closed;
 }
 
 bool PeerSender::wait_backoff(std::size_t ms) {
@@ -260,15 +339,19 @@ bool PeerSender::wait_backoff(std::size_t ms) {
                        [this] { return stopping_; });
 }
 
-void PeerSender::send_raw(const std::string m){
+bool PeerSender::send_raw(const std::string& m){
   std::string frame = net::encode(m);
   {
-   std::lock_guard<std::mutex> lk(mtx_);
-    if (stopping_) return;
-    if (queue_.size() >= kMaxTasks) return;
-    if (queued_bytes_ + frame.size() > kMaxBytes) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (stopping_) return false;
+    if (queue_.size() >= kMaxTasks ||
+        queued_bytes_ + frame.size() > kMaxBytes) {
+      send_full_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
     queued_bytes_ += frame.size();
     queue_.push_back(std::move(frame));
   }
   cv_.notify_one();
+  return true;
 } 

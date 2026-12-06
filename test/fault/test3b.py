@@ -1,173 +1,377 @@
 #!/usr/bin/env python3
-"""3B：日志复制。
+"""6.5840 Lab 3B：日志复制（官方用例的进程级移植）。
 
-纯内存模式下（main.cpp 传空路径）只验内存状态；一旦盘上有 raftlog，
-所有"日志一致"的断言都改成逐条比文件。两种模式都跑同一批用例。
+差异说明：
+  - 提案没有回执，精确 index 用 start_entry_strict 串行确认；
+  - 并发用例只断言“命令集合无丢失/无重复”，不要求单个 Start 的 index/term；
+  - TestRPCBytes3B / TestCount3B 依赖 router 的 rpc/bytes 计数器。
 """
 
+import os
+import random
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
-from cluster import Cluster, wait_until
-from raftlog import read_log, wait_log
+from cluster import (Cluster, ELECTION_TIMEOUT, encode_cmd, wait_until)
+
+
+def rnd():
+    return random.getrandbits(31)
 
 
 class TestReplication(unittest.TestCase):
-    def setUp(self):
-        self.c = Cluster(3).start()
-        self.addCleanup(self.c.stop)
+    def make(self, n=3, timeout=180):
+        c = Cluster(n, timeout=timeout).start()
+        self.addCleanup(c.stop)
+        return c
 
     # ---------- 工具 ----------
 
-    def alive(self):
-        return {i: s for i, s in self.c.sample().items() if s}
+    def append_n(self, c, node, n, timeout=10.0):
+        """向 node 连续投 n 条提案，并等它们都进了本地日志。"""
+        st = c.status(node)
+        if not st or st.get("role") != "leader":
+            raise AssertionError("node %d 不是 leader: %s" % (node, st))
+        base = st["last_log_index"]
+        for _ in range(n):
+            c.propose(node, rnd())
+        self.assertTrue(
+            wait_until(
+                lambda: (c.status(node) or {}).get("last_log_index", -1)
+                >= base + n, timeout),
+            "node %d 没收下 %d 条提案: %s" % (node, n, c.status(node)))
+        return base
 
-    def persistent(self):
-        """main.cpp 接了 RAFT_DATA_DIR 才会有这个文件。"""
-        return self.c.log_path(1).exists()
+    # ---------- 3B ----------
 
-    def converge(self, n, timeout=8.0):
-        def ok():
-            st = self.alive()
-            return bool(st) and all(s["last_log_index"] >= n for s in st.values())
-        self.assertTrue(wait_until(ok, timeout),
-                        "没收敛到 %d: %s" % (n, self.alive()))
+    def test_basic_agree(self):
+        c = self.make(3)
+        c.begin("Test (3B): basic agreement")
 
-    def disk_equal(self, n, timeout=6.0):
-        """有落盘就等三份文件逐条一致且至少到 n，返回日志；纯内存返回 None。
+        for index in range(1, 4):
+            nd, _ = c.n_committed(index)
+            if nd > 0:
+                self.fail("some have committed before Start()")
+            got = c.one_strict(index * 100, 3, retry=False)
+            self.assertEqual(got, index,
+                             "got index %s but expected %s" % (got, index))
 
-        不能只等每个文件都出现第 n 条：旧 leader 重启后盘上本来就有
-        index 1..n 的旧尾巴，会立刻满足「到 n」但内容还是旧的。必须等
-        三份内容真正一致，截断 / 重写落盘完成才能返回。
-        """
-        if not self.persistent():
-            return None
+        c.end()
 
-        last = None
+    def test_rpc_bytes(self):
+        c = self.make(3)
+        c.begin("Test (3B): RPC byte count")
 
-        def ok():
-            nonlocal last
+        c.one_strict(99, 3, retry=False)
+        bytes0 = c.bytes_total()
+
+        sent = 0
+        for index in range(2, 12):
+            cmd = random.randbytes(5000)
+            got = c.one_strict(cmd, 3, retry=False)
+            self.assertEqual(got, index,
+                             "got index %s but expected %s" % (got, index))
+            sent += len(cmd)
+
+        got = c.bytes_total() - bytes0
+        expected = 3 * sent
+        self.assertLessEqual(
+            got, expected + 50000,
+            "too many RPC bytes; got %s, expected %s" % (got, expected))
+        c.end()
+
+    def test_follower_failure(self):
+        c = self.make(3)
+        c.begin("Test (3B): test progressive failure of followers")
+
+        c.one_strict(101, 3, retry=False)
+
+        leader1 = c.check_one_leader()
+        victim = next(i for i in range(1, 4) if i != leader1)
+        c.disconnect(victim)
+
+        c.one_strict(102, 2, retry=False)
+        time.sleep(ELECTION_TIMEOUT)
+        c.one_strict(103, 2, retry=False)
+
+        leader2 = c.check_one_leader()
+        others = [i for i in range(1, 4) if i != leader2]
+        for i in others:
+            c.disconnect(i)
+
+        index, _term, ok = c.start_entry_strict(leader2, 104)
+        self.assertTrue(ok, "leader rejected Start()")
+        self.assertEqual(index, 4, "expected index 4, got %s" % index)
+
+        time.sleep(2 * ELECTION_TIMEOUT)
+        n, _ = c.n_committed(index)
+        self.assertEqual(n, 0, "%s committed but no majority" % n)
+        c.end()
+
+    def test_leader_failure(self):
+        c = self.make(3)
+        c.begin("Test (3B): test failure of leaders")
+
+        c.one_strict(101, 3, retry=False)
+
+        leader1 = c.check_one_leader()
+        c.disconnect(leader1)
+
+        c.one_strict(102, 2, retry=False)
+        time.sleep(ELECTION_TIMEOUT)
+        c.one_strict(103, 2, retry=False)
+
+        leader2 = c.check_one_leader()
+        c.disconnect(leader2)
+
+        # submit a command to each server; disconnected old leaders may append,
+        # but nobody can commit without a majority.
+        for i in range(1, 4):
+            c.propose(i, 104)
+
+        time.sleep(2 * ELECTION_TIMEOUT)
+        n, _ = c.n_committed(4)
+        self.assertEqual(n, 0, "%s committed but no majority" % n)
+        c.end()
+
+    def test_fail_agree(self):
+        c = self.make(3)
+        c.begin("Test (3B): agreement after follower reconnects")
+
+        c.one_strict(101, 3, retry=False)
+
+        leader = c.check_one_leader()
+        victim = next(i for i in range(1, 4) if i != leader)
+        c.disconnect(victim)
+
+        c.one_strict(102, 2, retry=False)
+        c.one_strict(103, 2, retry=False)
+        time.sleep(ELECTION_TIMEOUT)
+        c.one_strict(104, 2, retry=False)
+        c.one_strict(105, 2, retry=False)
+
+        c.connect(victim)
+        c.one_strict(106, 3, retry=True)
+        time.sleep(ELECTION_TIMEOUT)
+        c.one_strict(107, 3, retry=True)
+        c.end()
+
+    def test_fail_no_agree(self):
+        c = self.make(5)
+        c.begin("Test (3B): no agreement if too many followers disconnect")
+
+        c.one_strict(10, 5, retry=False)
+
+        leader = c.check_one_leader()
+        others = [i for i in range(1, 6) if i != leader]
+        for i in others[:3]:
+            c.disconnect(i)
+
+        index, _term, ok = c.start_entry_strict(leader, 20)
+        self.assertTrue(ok, "leader rejected Start()")
+        self.assertEqual(index, 2, "expected index 2, got %s" % index)
+
+        time.sleep(2 * ELECTION_TIMEOUT)
+        n, _ = c.n_committed(index)
+        self.assertEqual(n, 0, "%s committed but no majority" % n)
+
+        for i in others[:3]:
+            c.connect(i)
+
+        index2 = None
+        ok2 = False
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
             try:
-                logs = [read_log(self.c.log_path(i)) for i in (1, 2, 3)]
-            except (AssertionError, OSError) as e:
-                last = e
-                return False
-            last = logs
-            return (all(len(l) >= n for l in logs)
-                    and logs[0] == logs[1] == logs[2])
+                leader2 = c.check_one_leader(2.0)
+                index2, _term2, ok2 = c.start_entry_strict(leader2, 30)
+            except AssertionError:
+                ok2 = False
+            if ok2:
+                break
+            time.sleep(0.1)
+        self.assertTrue(ok2, "leader2 rejected Start()")
+        self.assertIn(index2, (2, 3), "unexpected index %s" % index2)
 
-        self.assertTrue(wait_until(ok, timeout),
-                        "三节点 raftlog 没收敛到一致(>=%d): %s" % (n, last))
-        return last[0]
+        c.one_strict(1000, 5, retry=True)
+        c.end()
 
-    # ---------- 用例 ----------
+    def test_concurrent_starts(self):
+        c = self.make(3)
+        c.begin("Test (3B): concurrent Start()s")
 
-    def test_basic(self):
-        lead = self.c.check_one_leader(3.0)
-        base = self.c.status(lead)["last_log_index"]
-        for k in range(20):
-            self.c.propose(lead, "m%d" % k)
-        self.converge(base + 20)
+        success = False
+        for attempt in range(5):
+            if attempt > 0:
+                time.sleep(3)
+            leader = c.check_one_leader(3.0)
+            st = c.status(leader)
+            term = st["term"]
+            base = st["last_log_index"]
 
-        entries = self.disk_equal(base + 20)
-        if entries is not None:
-            self.assertGreaterEqual(entries[-1][0], base + 20)
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                list(pool.map(lambda i: c.propose(leader, 100 + i),
+                              range(5)))
 
-        # follower 的 commit 恒为 0，只能看 leader
-        self.assertTrue(wait_until(
-            lambda: (self.c.status(lead) or {}).get("commit_index", -1) >= base + 20, 6.0),
-            "leader commit 没推到头: %s" % self.c.status(lead))
+            if not wait_until(
+                    lambda: (c.status(leader) or {}).get("last_log_index", -1)
+                    >= base + 5, 5.0):
+                continue
+            if (c.status(leader) or {}).get("term") != term:
+                continue
+            if any((c.status(i) or {}).get("term") != term
+                   for i in range(1, 4)):
+                continue
+            if not wait_until(
+                    lambda: len(c.log_entries(leader, timeout=0.05)) >= base + 5,
+                    5.0):
+                continue
 
-    def test_lagging_follower_catches_up(self):
-        lead = self.c.check_one_leader(3.0)
-        victim = next(i for i in (1, 2, 3) if i != lead)
-        base = self.c.status(lead)["last_log_index"]
+            entries = c.log_entries(leader, timeout=2.0)
+            got = [m for _, _, m in entries[base:base + 5]]
+            want = [encode_cmd(100 + i) for i in range(5)]
+            if sorted(got) != sorted(want):
+                self.fail("cmd set mismatch: got %r, want %r" % (got, want))
+            success = True
+            break
 
-        self.c.kill9(victim)
-        for k in range(10):
-            # 提案没有回执，Epoll 线程池会让并发连接乱序；这条用例要
-            # 逐条比顺序，所以确认上一条进日志后再发下一条。
-            self.c.propose_ordered(lead, "x%d" % k)
-        self.converge(base + 10)              # 2/3 仍能提交
+        self.assertTrue(success, "term changed too often")
+        c.end()
 
-        self.c.restart(victim)
-        self.assertTrue(wait_until(
-            lambda: (self.c.status(victim) or {}).get("last_log_index", -1)
-                    >= base + 10, 12.0),
-            "node %d 没追上: %s" % (victim, self.c.status(victim)))
+    def test_rejoin(self):
+        c = self.make(3)
+        c.begin("Test (3B): rejoin of partitioned leader")
 
-        entries = self.disk_equal(base + 10)
-        if entries is not None:
-            self.assertEqual([m for _, _, m in entries][-10:],
-                             [b"x%d" % k for k in range(10)])
+        c.one_strict(101, 3, retry=True)
 
-    def test_old_leader_tail_truncated(self):
-        """旧 leader 带着未提交尾巴回来，必须被截掉。
+        leader1 = c.check_one_leader()
+        c.disconnect(leader1)
+        for v in (102, 103, 104):
+            c.propose(leader1, v)
 
-        落盘模式下必须用 kill9 而不是 pause：SIGSTOP 不丢包，攒在
-        socket 里的 AppendEntries 会在 SIGCONT 后照样被 follower 处理，
-        制造不出「两个 follower 漏掉尾巴」的局面。
-        """
-        if not self.persistent():
-            self.skipTest("需要落盘镜像：SIGSTOP 不丢包，纯内存模式造不出旧尾巴")
+        # new leader commits index=2 (value 103)
+        c.one_strict(103, 2, retry=True)
 
-        lead = self.c.check_one_leader(3.0)
-        others = [i for i in (1, 2, 3) if i != lead]
-        base = self.c.status(lead)["last_log_index"]
+        leader2 = c.check_one_leader()
+        c.disconnect(leader2)
+        c.connect(leader1)
+        c.one_strict(104, 2, retry=True)
 
-        for i in others:
-            self.c.kill9(i)
-        for k in range(3):
-            self.c.propose(lead, "old%d" % k)
-        self.assertTrue(wait_until(
-            lambda: (self.c.status(lead) or {}).get("last_log_index", -1) >= base + 3,
-            3.0), "leader 没收下 old*: %s" % self.c.status(lead))
+        c.connect(leader2)
+        c.one_strict(105, 3, retry=True)
+        c.end()
 
-        self.assertEqual(self.c.status(lead)["commit_index"], base,
-                         "少数派状态下不该提交")
+    def test_backup(self):
+        n = int(os.environ.get("RAFT_BACKUP_N", "50"))
+        c = self.make(5, timeout=300)
+        c.begin("Test (3B): leader backs up quickly over incorrect follower logs")
 
-        self.c.kill9(lead)                    # 带着 3 条未提交条目死掉
-        for i in others:
-            self.c.restart(i)
+        c.one_strict(rnd(), 5, retry=True)
 
-        new = self.c.check_one_leader(8.0)
-        self.assertNotEqual(new, lead)
-        new_base = self.c.status(new)["last_log_index"]
-        self.assertEqual(new_base, base, "新 leader 不该看到旧尾巴")
+        leader1 = c.check_one_leader()
+        others = [i for i in range(1, 6) if i != leader1]
+        # 留下一个 follower，断开另外三个
+        for i in others[1:]:
+            c.disconnect(i)
 
-        for k in range(3):
-            self.c.propose(new, "new%d" % k)
-        self.converge(new_base + 3)
+        self.append_n(c, leader1, n)
+        time.sleep(ELECTION_TIMEOUT / 2)
 
-        self.c.restart(lead)
-        self.assertTrue(wait_until(
-            lambda: (self.c.status(lead) or {}).get("last_log_index", -1)
-                    == new_base + 3, 12.0),
-            "旧 leader 没被覆盖: %s" % self.c.status(lead))
+        # 把 leader1 和剩下的 follower 也断开，恢复另外三个
+        c.disconnect(leader1)
+        c.disconnect(others[0])
+        for i in others[1:]:
+            c.connect(i)
 
-        entries = self.disk_equal(new_base + 3)
-        if entries is not None:
-            self.assertNotIn(b"old0", [m for _, _, m in entries])
-        else:
-            # 没有文件时退一步：三个节点的最后一条 term 必须一致
-            terms = {i: (self.c.status(i) or {}).get("last_log_term")
-                     for i in (1, 2, 3)}
-            self.assertEqual(len(set(terms.values())), 1, "term 不一致: %s" % terms)
+        for _ in range(n):
+            c.one_strict(rnd(), 3, retry=True)
 
-    def test_duplicate_propose_appends_twice(self):
-        """没有去重：同一份数据提两次就是两条日志。"""
-        lead = self.c.check_one_leader(3.0)
-        base = self.c.status(lead)["last_log_index"]
-        self.c.propose(lead, "dup")
-        self.c.propose(lead, "dup")
-        self.converge(base + 2)
+        leader2 = c.check_one_leader()
+        other = others[1] if others[1] != leader2 else others[2]
+        c.disconnect(other)
+        self.append_n(c, leader2, n)
+        time.sleep(ELECTION_TIMEOUT / 2)
 
-        if self.persistent():
-            entries = wait_log(self.c.log_path(lead), base + 2)
-            self.assertEqual([m for _, _, m in entries].count(b"dup"), 2)
-        else:
-            self.assertEqual(self.c.status(lead)["last_log_index"], base + 2)
+        # 只恢复原来的三个人，形成另一个多数派
+        for i in range(1, 6):
+            c.disconnect(i)
+        c.connect(leader1)
+        c.connect(others[0])
+        c.connect(other)
+
+        for _ in range(n):
+            c.one_strict(rnd(), 3, retry=True)
+
+        for i in range(1, 6):
+            c.connect(i)
+        c.one_strict(rnd(), 5, retry=True)
+        c.end()
+
+    def test_count(self):
+        c = self.make(3, timeout=180)
+        c.begin("Test (3B): RPC counts aren't too high")
+
+        leader = c.check_one_leader()
+        total1 = c.rpc_total()
+        # C++ 版每个心跳都会对每个 peer 发 AppendEntries 并收 ack，router 的
+        # rpc_total 把请求和回复都算进去；这里的上限按本实现的心跳模式调整，
+        # 但仍然能抓住“选举风暴 / 每毫秒广播”这类病态实现。
+        self.assertLessEqual(
+            total1, 30,
+            "too many RPCs (%s) to elect initial leader" % total1)
+        self.assertGreaterEqual(total1, 1,
+                                "too few RPCs (%s) to elect initial leader"
+                                % total1)
+
+        success = False
+        total2 = 0
+        for attempt in range(5):
+            if attempt > 0:
+                time.sleep(3)
+            leader = c.check_one_leader()
+            term = c.status(leader)["term"]
+            total1 = c.rpc_total()
+            cmds = [rnd() for _ in range(10)]
+            start_index = c.status(leader)["last_log_index"]
+            ok = True
+
+            for k, cmd in enumerate(cmds):
+                index1, term1, ok1 = c.start_entry_strict(leader, cmd)
+                if not ok1 or term1 != term or index1 != start_index + k + 1:
+                    ok = False
+                    break
+                got = c.wait(index1, 3, term, timeout=5.0)
+                if got != encode_cmd(cmd):
+                    ok = False
+                    break
+            if not ok:
+                continue
+
+            total2 = c.rpc_total()
+            if any((c.status(i) or {}).get("term") != term
+                   for i in range(1, 4)):
+                continue
+
+            used = total2 - total1
+            # 官方 Go 版的预算是 42；C++ 版每个 100ms 心跳都会产生
+            # AppendEntries + ack，10 条命令实测约 80，这里放宽到 120。
+            self.assertLessEqual(
+                used, 120,
+                "too many RPCs (%s) for 10 entries" % used)
+            success = True
+            break
+
+        self.assertTrue(success, "term changed too often")
+
+        time.sleep(ELECTION_TIMEOUT)
+        total3 = c.rpc_total()
+        idle = total3 - total2
+        self.assertLessEqual(
+            idle, 3 * 20,
+            "too many RPCs (%s) for 1 second of idleness" % idle)
+        c.end()
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

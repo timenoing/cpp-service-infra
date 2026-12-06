@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""6.824 / 6.5840 Lab 3A 风格的选主测试。
+"""6.5840 Lab 3A 风格的选主测试。
 
 跑法:
     python3 test/fault/test_election.py -v
@@ -10,13 +10,13 @@ import random
 import time
 import unittest
 
-from cluster import Cluster
+from cluster import Cluster, ELECTION_TIMEOUT, seed_tests
 
 
 class Lab3A(unittest.TestCase):
     def setUp(self):
         self.cfg = None
-        random.seed(20261118)
+        seed_tests(default=20261118)
 
     def tearDown(self):
         if self.cfg:
@@ -24,14 +24,15 @@ class Lab3A(unittest.TestCase):
             self.cfg = None
 
     def cluster(self, n):
-        self.cfg = Cluster(n).start()
+        self.cfg = Cluster(n, timeout=120).start()
         return self.cfg
 
     # ---------------------------------------------------------------
 
     def test_initial_election(self):
-        """无故障时只选一次，之后 term 和 leader 都不动。"""
+        """TestInitialElection3A：选主后 term 和 leader 都不动。"""
         cfg = self.cluster(3)
+        cfg.begin("Test (3A): initial election")
 
         leader = cfg.check_one_leader(3.0)
         snapshot = cfg.check_terms_stable(1.0)
@@ -39,74 +40,75 @@ class Lab3A(unittest.TestCase):
 
         again = cfg.check_one_leader(1.0)
         self.assertEqual(leader, again, "无故障时 leader 不该变")
+        cfg.check_terms()
         cfg.check_terms_stable(1.0)
+        cfg.end()
 
     def test_reelection(self):
-        """断开 leader 要重选，重连回来不能一直抢。"""
+        """TestReElection3A：断开 leader 要重选，重连回来不能一直抢。"""
         cfg = self.cluster(3)
+        cfg.begin("Test (3A): re-election")
 
         old = cfg.check_one_leader(3.0)
-
-        cfg.pause(old)
+        cfg.disconnect(old)
         new = cfg.check_one_leader(3.0)
         self.assertNotEqual(new, old, "断开旧 leader 后应该选出别的节点")
 
         # 旧 leader 回来会触发一次重新选举，之后必须稳定
-        cfg.resume(old)
-        time.sleep(1.0)
+        cfg.connect(old)
+        time.sleep(ELECTION_TIMEOUT)
         cfg.check_one_leader(3.0)
         cfg.check_terms_stable(1.0)
+        cfg.end()
 
     def test_no_leader_without_majority(self):
-        """3 节点里只剩 1 个在，不该有 leader。"""
+        """3 节点里只剩 1 个可达，不该有 leader。"""
         cfg = self.cluster(3)
+        cfg.begin("Test (3A): no leader without majority")
 
         leader = cfg.check_one_leader(3.0)
         others = [i for i in range(1, 4) if i != leader]
-
-        # 必须把 leader 一起停掉：当前实现没有 quorum-loss 退位，
-        # 少数的 leader 会一直自报 leader
-        cfg.pause(leader)
-        cfg.pause(others[0])
+        cfg.disconnect(leader)
+        cfg.disconnect(others[0])
         cfg.check_no_leader(1.5)
 
-        cfg.resume(others[0])
+        cfg.connect(others[0])
         cfg.check_one_leader(3.0)
-
-        cfg.resume(leader)
-        time.sleep(1.0)
+        cfg.connect(leader)
+        time.sleep(ELECTION_TIMEOUT)
         cfg.check_one_leader(3.0)
         cfg.check_terms_stable(1.0)
+        cfg.end()
 
     def test_many_elections(self):
-        """5 节点，反复随机断开 1-2 个，每次都该有唯一 leader。"""
+        """TestManyElections3A：5 节点反复断开 1-2 个，每次都该有唯一 leader。"""
         cfg = self.cluster(5)
+        cfg.begin("Test (3A): many elections")
 
         for _ in range(6):
             leader = cfg.check_one_leader(3.0)
             others = [i for i in range(1, 6)
-                      if i != leader and i not in cfg.paused]
+                      if i != leader and i not in cfg.net_down]
             for i in random.sample(others, random.randint(0, min(2, len(others)))):
-                cfg.pause(i)
+                cfg.disconnect(i)
 
             cfg.check_one_leader(3.0)
-
             for i in range(1, 6):
-                cfg.resume(i)
+                cfg.connect(i)
             time.sleep(0.8)
             cfg.check_one_leader(3.0)
             cfg.check_terms_stable(0.5)
+        cfg.end()
 
-    @unittest.skip("已知缺陷：candidate 收到同任期 AppendEntries 不退位，"
-                   "恢复后的旧 leader 会长期停在 candidate")
     def test_old_leader_becomes_follower(self):
         """旧 leader 重连后应该退成 floower，而不是卡在 candidate。"""
         cfg = self.cluster(3)
+        cfg.begin("Test (3A): old leader becomes follower")
 
         old = cfg.check_one_leader(3.0)
-        cfg.pause(old)
+        cfg.disconnect(old)
         cfg.check_one_leader(3.0)
-        cfg.resume(old)
+        cfg.connect(old)
 
         deadline = time.time() + 3.0
         role = None
@@ -115,9 +117,14 @@ class Lab3A(unittest.TestCase):
             if status:
                 role = status["role"]
                 if role == "floower":
-                    return
+                    break
             time.sleep(0.05)
-        self.assertEqual(role, "floower")
+        self.assertEqual(
+            role, "floower",
+            "旧 leader 重连后没有退位, logs=%s" % cfg.logs())
+        cfg.check_one_leader(3.0)
+        cfg.check_terms_stable(1.0)
+        cfg.end()
 
 
 if __name__ == "__main__":

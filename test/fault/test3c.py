@@ -1,91 +1,123 @@
 #!/usr/bin/env python3
-"""3C：持久化。
+"""6.5840 Lab 3C：持久化（官方 Persist1/2/3 的进程级移植）。"""
 
-这三个用例都要求节点真的把日志写到盘上。main.cpp 目前还传空路径，
-所以整类会 skip，并打印一行为什么。接上 RAFT_DATA_DIR 之后自动开始跑。
-"""
-
+import time
 import unittest
 
-from cluster import Cluster, wait_until
-from raftlog import read_log, wait_log
+from cluster import Cluster, ELECTION_TIMEOUT
+
+
+def cycle(leader, k, n):
+    """0-based 的 (leader+k)%n 映射回 1..n 的节点 id。"""
+    return ((leader - 1 + k) % n) + 1
 
 
 class TestPersistence(unittest.TestCase):
-    def setUp(self):
-        self.c = Cluster(3).start()
-        self.addCleanup(self.c.stop)
-        if not self.c.log_path(1).exists():
-            self.skipTest("节点没有落盘（main.cpp 传的是空路径），3C 需要 "
-                          "raft_node 读 RAFT_DATA_DIR 并把 raftlog 写进去")
+    def make(self, n, timeout=240):
+        c = Cluster(n, timeout=timeout).start()
+        self.addCleanup(c.stop)
+        return c
 
-    # ---------- 工具 ----------
+    def test_persist1(self):
+        c = self.make(3)
+        c.begin("Test (3C): basic persistence")
 
-    def propose_n(self, n, prefix):
-        lead = self.c.check_one_leader(3.0)
-        base = self.c.status(lead)["last_log_index"]
-        for k in range(n):
-            self.c.propose(lead, "%s%d" % (prefix, k))
-        self.assertTrue(wait_until(
-            lambda: all((s or {}).get("last_log_index", -1) >= base + n
-                        for s in self.c.sample().values()), 10.0),
-            "内存没收敛: %s" % self.c.sample())
-        # 落盘比内存慢一个心跳，必须等磁盘
-        for i in (1, 2, 3):
-            wait_log(self.c.log_path(i), base + n)
-        return lead, base + n
+        c.one_strict(11, 3, retry=True)
 
-    # ---------- 用例 ----------
+        # crash and re-start all
+        for i in range(1, 4):
+            c.restart(i)
+        for i in range(1, 4):
+            c.disconnect(i)
+            c.connect(i)
 
-    def test_restart_preserves_log(self):
-        lead, last = self.propose_n(10, "p")
-        before = {i: read_log(self.c.log_path(i)) for i in (1, 2, 3)}
-        old_term = self.c.status(lead)["term"]
+        c.one_strict(12, 3, retry=True)
 
-        for i in (1, 2, 3):
-            self.c.kill9(i)
-        for i in (1, 2, 3):
-            self.c.restart(i)
+        leader1 = c.check_one_leader()
+        c.disconnect(leader1)
+        c.restart(leader1)
+        c.connect(leader1)
 
-        new = self.c.check_one_leader(10.0)
-        after = {i: read_log(self.c.log_path(i)) for i in (1, 2, 3)}
-        for i in (1, 2, 3):
-            self.assertEqual(before[i], after[i], "node%d 重启后日志变了" % i)
-        self.assertGreaterEqual(self.c.status(new)["term"], old_term)
-        self.assertEqual(self.c.status(new)["last_log_index"], last)
+        c.one_strict(13, 3, retry=True)
 
-    def test_torn_tail_is_truncated(self):
-        self.propose_n(5, "t")
-        for i in (1, 2, 3):
-            self.c.kill9(i)
+        leader2 = c.check_one_leader()
+        c.disconnect(leader2)
+        c.one_strict(14, 2, retry=True)
+        c.restart(leader2)
+        c.connect(leader2)
 
-        good = read_log(self.c.log_path(1))
-        size = self.c.log_path(1).stat().st_size
-        with open(self.c.log_path(1), "ab") as f:      # 半帧 + 垃圾
-            f.write(b"\x00\x00\x00\x40" + b"\xaa" * 8)
+        c.wait(4, 3, -1, timeout=10.0)  # wait for leader2 to join before killing i3
 
-        for i in (1, 2, 3):
-            self.c.restart(i)
-        self.c.check_one_leader(10.0)
+        i3 = next(i for i in range(1, 4) if i != c.check_one_leader())
+        c.disconnect(i3)
+        c.one_strict(15, 2, retry=True)
+        c.restart(i3)
+        c.connect(i3)
 
-        self.assertEqual(self.c.log_path(1).stat().st_size, size,
-                         "半帧没被截掉")
-        self.assertEqual(read_log(self.c.log_path(1)), good)
+        c.one_strict(16, 3, retry=True)
+        c.end()
 
-    def test_leader_kill9_keeps_committed(self):
-        lead, last = self.propose_n(10, "c")
-        self.assertTrue(wait_until(
-            lambda: (self.c.status(lead) or {}).get("commit_index", -1) >= last, 6.0),
-            "commit 没推到头: %s" % self.c.status(lead))
-        committed = read_log(self.c.log_path(lead))[:last]
+    def test_persist2(self):
+        n = 5
+        c = self.make(n, timeout=300)
+        c.begin("Test (3C): more persistence")
 
-        self.c.kill9(lead)
-        new = self.c.check_one_leader(10.0)
-        self.assertTrue(wait_until(
-            lambda: (self.c.status(new) or {}).get("last_log_index", -1) >= last, 8.0))
-        self.assertEqual(read_log(self.c.log_path(new))[:last], committed,
-                         "已提交条目在换主后丢了")
+        index = 1
+        for _ in range(5):
+            c.one_strict(10 + index, n, retry=True)
+            index += 1
+
+            leader1 = c.check_one_leader()
+            c.disconnect(cycle(leader1, 1, n))
+            c.disconnect(cycle(leader1, 2, n))
+            c.one_strict(10 + index, n - 2, retry=True)
+            index += 1
+
+            c.disconnect(cycle(leader1, 0, n))
+            c.disconnect(cycle(leader1, 3, n))
+            c.disconnect(cycle(leader1, 4, n))
+
+            c.restart(cycle(leader1, 1, n))
+            c.restart(cycle(leader1, 2, n))
+            c.connect(cycle(leader1, 1, n))
+            c.connect(cycle(leader1, 2, n))
+            time.sleep(ELECTION_TIMEOUT)
+
+            c.restart(cycle(leader1, 3, n))
+            c.connect(cycle(leader1, 3, n))
+            c.one_strict(10 + index, n - 2, retry=True)
+            index += 1
+
+            c.connect(cycle(leader1, 4, n))
+            c.connect(cycle(leader1, 0, n))
+
+        c.one_strict(1000, n, retry=True)
+        c.end()
+
+    def test_persist3(self):
+        n = 3
+        c = self.make(n)
+        c.begin("Test (3C): partitioned leader and one follower crash")
+
+        c.one_strict(101, 3, retry=True)
+
+        leader = c.check_one_leader()
+        c.disconnect(cycle(leader, 2, n))
+        c.one_strict(102, 2, retry=True)
+
+        c.crash1(cycle(leader, 0, n))
+        c.crash1(cycle(leader, 1, n))
+        c.connect(cycle(leader, 2, n))
+        c.start1(cycle(leader, 0, n))
+        c.connect(cycle(leader, 0, n))
+
+        c.one_strict(103, 2, retry=True)
+
+        c.start1(cycle(leader, 1, n))
+        c.connect(cycle(leader, 1, n))
+        c.one_strict(104, 3, retry=True)
+        c.end()
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

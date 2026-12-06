@@ -2,24 +2,24 @@
 #define RAFTNODE
 #include <set>
 #include <random>
+#include <array>
+#include <atomic>
+
 #include "mq/raft/raft_message.h"
 #include "Epoll.h"
 #include "mq/raft/raft_inbox.h"
-#include "mq/raft//peer_sender.h"
+#include "mq/raft/raft_transport.h"
 #include "mq/io/File_io.h"
 constexpr uint32_t RAFT_HEAD_MAGIC =0x52485354;
 constexpr uint32_t RAFT_LOG_MAGIC =0x524C4F47;
-struct peerSenderconfig{
-      uint32_t id=0;
-      uint16_t port=0;
-      std::string ip;
-};
 struct raftconfig{
+    TransportMode mode = TransportMode::Direct;
     uint32_t me=0;
     uint16_t listen_port=0;
+    std::string bind_ip = "127.0.0.1";
     uint16_t router_port=0;
     std::string router_ip;
-     std::vector<peerSenderconfig> peers;
+    std::vector<peerSenderconfig> peers;
 };
 class raftnode{
       public:
@@ -81,7 +81,11 @@ class raftnode{
       inboundmsg box;
       Raft_inbox inbox;
       Epoll epoll_;
-      std::unique_ptr<PeerSender> router_;
+      std::unique_ptr<RaftTransport> transport_;
+      std::atomic<uint64_t> rpc_sent_{0};
+      std::atomic<uint64_t> bytes_sent_{0};
+      std::atomic<uint64_t> send_fail_total_{0};
+      std::array<std::atomic<uint64_t>, 64> send_fail_by_to_{};
       std::random_device rd;
       uint64_t hs_seq_ = 0;     // 上次写入的 seq
        int hs_slot_ = 0;        //上次写入成功的槽

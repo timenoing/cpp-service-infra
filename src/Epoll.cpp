@@ -91,7 +91,12 @@ int Epoll::create_fd(int a){ //放在那个端口上
     }
     addr.sin_family=AF_INET;
     addr.sin_port=htons(a);
-    addr.sin_addr.s_addr=INADDR_ANY;
+    if(bind_ip_.empty()){
+        addr.sin_addr.s_addr=INADDR_ANY;
+    }else if(inet_pton(AF_INET, bind_ip_.c_str(), &addr.sin_addr)!=1){
+        close(mlisten);
+        return -1;
+    }
     int opt = 1;
     if (setsockopt(mlisten, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
         perror("setsockopt SO_REUSEADDR"); // 打印但不要返回，不影响主要功能

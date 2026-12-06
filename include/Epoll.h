@@ -10,6 +10,7 @@
 #include<netinet/in.h>
 #include<fcntl.h>
 #include<string.h>
+#include<string>
 #include<arpa/inet.h>
 #include"ThreadPool.h"
 #include <Message.h>
@@ -31,6 +32,7 @@ class Epoll{
     ~Epoll();
     bool start(int port);//创建变量函数
     void set_handler(std::function<std::string (const std::string&)> message_handler);
+    void set_bind_ip(const std::string& ip) { bind_ip_ = ip; }
     private:
     Donequeue done;
     ThreadPool epoll_poll;//线程池
@@ -52,6 +54,7 @@ class Epoll{
     struct epoll_event ev;//兴趣列表
     struct epoll_event ev_wake;
     std::function<std::string (const std::string&)> message_handler;
+    std::string bind_ip_;
     uint64_t conn_id=0;
 };
 #endif
