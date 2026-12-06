@@ -373,8 +373,8 @@ void raftnode::on_message(const inboundmsg& n){
     if(v->term>term){
         becomefloower(v->term);
          return;}
-    if(v->vote){
-        votecount++; 
+    if(v->vote&&v->term==term){
+        votecount++;
     }
    } if(const auto* v=std::get_if<AppendEntries>(&n.msg)){
     AppendEntriesreply m{};

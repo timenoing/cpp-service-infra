@@ -200,22 +200,41 @@ def check_logdir(logdir, n=None):
                     "node%d=(term %d, %r)"
                     % (idx, cur[2], cur[0], cur[1], i, term, msg))
     for idx, (term, msg, owner) in sorted(ref.items()):
+        holders = [
+            (e[-1][1], e[-1][0])
+            for e in logs.values()
+            if e and len(e) >= idx
+            and (e[idx - 1][1], e[idx - 1][2]) == (term, msg)
+        ]
         for i, ents in logs.items():
             if not ents or len(ents) < idx:
                 continue
             t2, m2 = ents[idx - 1][1], ents[idx - 1][2]
             if (t2, m2) == (term, msg):
                 continue
+            # 两边都提交了：确定的分叉，直接报
+            if commits.get(i, 0) >= idx:
+                problems.append(
+                    "index %d 已被 node%d 提交为 (term %d, %r)，"
+                    "node%d 也提交了 (term %d, %r)"
+                    % (idx, owner, term, msg, i, t2, m2))
+                continue
             # 单纯“落后的旧尾巴”是合法的：节点在 index 之后没有任何更高
             # term 的日志，重连后会被截断。只有当它已经走到过 committed
             # term 或更高的分支上（后面的日志 term >= 已提交 term），才说明
             # 存在一个不包含已提交日志的 leader 谱系，属于安全性错误。
             later = any(t >= term for _, t, _ in ents[idx:])
-            if t2 > term or later:
-                problems.append(
-                    "index %d 已被 node%d 提交为 (term %d, %r)，"
-                    "node%d 却是 (term %d, %r)"
-                    % (idx, owner, term, msg, i, t2, m2))
+            if not (t2 > term or later):
+                continue
+            # 再确认这条冲突分支“还能赢”：如果它的最后一条比所有持有
+            # 已提交值的节点都旧，它拿不到多数票，只会被截断，不算分叉。
+            cand_last = (ents[-1][1], ents[-1][0])
+            if holders and cand_last < min(holders):
+                continue
+            problems.append(
+                "index %d 已被 node%d 提交为 (term %d, %r)，"
+                "node%d 却是 (term %d, %r)"
+                % (idx, owner, term, msg, i, t2, m2))
 
     # 2. 同一 term 首条日志一致
     first = {}
