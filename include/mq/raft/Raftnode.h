@@ -21,6 +21,7 @@ struct raftconfig{
     std::string router_ip;
     std::vector<peerSenderconfig> peers;
 };
+
 class raftnode{
       public:
       raftnode(uint64_t peers_,mlog::io::File_io& io_,
@@ -53,6 +54,7 @@ class raftnode{
       void set_apply(std::function<void(uint64_t, uint64_t, const std::string&)> cb) {
       apply_cb = std::move(cb);
       }
+      uint64_t find_(uint64_t num_,uint64_t xterm);
       private:
       std::atomic<uint64_t> apply_idx{0};
       std::function<void(uint64_t index, uint64_t term, const std::string& payload)> apply_cb;

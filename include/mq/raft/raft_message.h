@@ -206,11 +206,11 @@ struct AppendEntriesreply {
   uint64_t xterm = 0;
   uint64_t follower_len = 0;  // follower 最后一条日志的 index，空日志为 0
   bool success = false;
+  uint64_t conflictindex=0;
+  uint64_t conflictterm=0;
 
-  // Wire order: term(u64), success(u8), xindex(u64), xterm(u64),
-  //             follower_len(u64).
   static bool Parse(std::string_view body, AppendEntriesreply& out) {
-    if (body.size() != 33) return false;
+    if (body.size() != 49) return false;
 
     std::size_t pos = 0;
     AppendEntriesreply tmp;
@@ -224,18 +224,22 @@ struct AppendEntriesreply {
     if (!raft_detail::get_u64(body, pos, tmp.xindex)) return false;
     if (!raft_detail::get_u64(body, pos, tmp.xterm)) return false;
     if (!raft_detail::get_u64(body, pos, tmp.follower_len)) return false;
+    if (!raft_detail::get_u64(body, pos, tmp.conflictindex)) return false;
+    if (!raft_detail::get_u64(body, pos, tmp.conflictterm)) return false;
     if (pos != body.size()) return false;
     out = tmp;
     return true;
   }
   std::string Encode() const {
     std::string out;
-    out.reserve(33);
+    out.reserve(49);
     raft_detail::put_u64(out, term);
     out.push_back(static_cast<char>(success ? 1 : 0));
     raft_detail::put_u64(out, xindex);
     raft_detail::put_u64(out, xterm);
     raft_detail::put_u64(out, follower_len);
+    raft_detail::put_u64(out, conflictindex);
+    raft_detail::put_u64(out, conflictterm);
     return out;
   }
 };

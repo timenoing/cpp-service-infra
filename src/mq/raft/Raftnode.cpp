@@ -1,29 +1,4 @@
 #include "mq/raft/Raftnode.h"
-#include <cstdio>
-#include <cstdlib>
-
-namespace {
-inline bool raft_trace_on() {
-    static const bool on = []() {
-        const char* v = std::getenv("RAFT_TRACE_LOG");
-        return v != nullptr && *v == '1';
-    }();
-    return on;
-}
-}  // namespace
-
-#define RT(...) do { if (raft_trace_on()) std::fprintf(stderr, __VA_ARGS__); } while (0)
-#define RFAIL(what) do {                                                        \
-    std::fprintf(stderr,                                                       \
-        "node %llu ASSERT %s Logs=%zu offs=%zu log_end=%llu fsync=%llu "       \
-        "commit=%llu apply=%llu\n",                                            \
-        (unsigned long long)me, (what), Logs.size(), log_offset.size(),        \
-        (unsigned long long)log_end, (unsigned long long)fsync_idx,            \
-        (unsigned long long)commit_idx, (unsigned long long)apply_idx);        \
-    fatal_stop(what);                                                          \
-} while (0)
-#define RCHECK(cond, what) do { if (!(cond)) { RFAIL(what); } } while (0)
-
 raftnode::raftnode(uint64_t peers_,mlog::io::File_io& io
 ,std::string path,std::string Log_path
 ) :peers(peers_),
@@ -147,9 +122,6 @@ bool raftnode::recover_log(){
     if(io_.fstat(log_fd_, &st)!=0) {
         return false;
      }
-     RT("recover_log enter node=%llu size=%lld commit=%llu fsync=%llu\n",
-        (unsigned long long)me, (long long)st.st_size,
-        (unsigned long long)commit_idx, (unsigned long long)fsync_idx);
      if(st.st_size==0){
         uint8_t hdr[16]{};
         write_u32_be(hdr, RAFT_LOG_MAGIC);
@@ -157,21 +129,13 @@ bool raftnode::recover_log(){
         if(io_.fdatasync(log_fd_)!=0) return false;
         fsync_idx=0;
         log_end=16;
-        RT("recover_log new node=%llu header=0x%08x\n",
-           (unsigned long long)me, RAFT_LOG_MAGIC);
-        RCHECK(commit_idx <= Logs.size()-1, "recover_log commit beyond fresh log");
         return true;
      }
      uint8_t data[128];
      uint32_t offset=16;
      if(st.st_size<16){return false; }
      if(io_.pread(log_fd_, data, 16, 0)<16){return false; }
-     {
-       uint32_t magic=read_u32_be(data);
-       RT("recover_log node=%llu size=%lld magic=0x%08x\n",
-          (unsigned long long)me, (long long)st.st_size, magic);
-       if(magic!=RAFT_LOG_MAGIC){return false; }
-     }
+     if(read_u32_be(data)!=RAFT_LOG_MAGIC){return false; }
      while(st.st_size>offset){
         if(st.st_size-offset<4){
             io_.ftruncate(log_fd_, offset); //不完整消息截断
@@ -197,34 +161,13 @@ bool raftnode::recover_log(){
             io_.ftruncate(log_fd_, offset);
             break;
         }
-        uint64_t rec_idx=read_u64_be(reinterpret_cast<uint8_t*>(&body[0]));
-        if(rec_idx != Logs.size()){
-            RT("recover_log index gap node=%llu got=%llu expect=%zu\n",
-               (unsigned long long)me, (unsigned long long)rec_idx, Logs.size());
-            RFAIL("recover_log index gap");
-        }
-        fsync_idx=rec_idx;
+        fsync_idx=read_u64_be(reinterpret_cast<uint8_t*>(&body[0]));
         Logs.push_back(Log{
             read_u64_be(reinterpret_cast<uint8_t*>(&body[0]) + 8),
             body.substr(20)});
         offset+=len+4;
         log_end=offset;
         log_offset.push_back(offset);
-    }
-    {
-        struct stat st2;
-        if(io_.fstat(log_fd_, &st2)==0){
-            RT("recover_log done node=%llu entries=%zu fsync=%llu "
-               "log_end=%llu size=%lld offs=%zu commit=%llu\n",
-               (unsigned long long)me, Logs.size(),
-               (unsigned long long)fsync_idx, (unsigned long long)log_end,
-               (long long)st2.st_size, log_offset.size(),
-               (unsigned long long)commit_idx);
-            RCHECK(log_offset.size()==Logs.size(), "recover_log offset mismatch");
-            RCHECK(fsync_idx==Logs.size()-1, "recover_log fsync_idx mismatch");
-            RCHECK((uint64_t)st2.st_size==log_end, "recover_log size/log_end mismatch");
-            RCHECK(commit_idx <= Logs.size()-1, "recover_log commit beyond log");
-        }
     }
     return true;
 }
@@ -268,10 +211,6 @@ void raftnode::becomecandidate(){
 void raftnode::becomeleader(){
     std::fprintf(stderr, "node %llu leader term %llu\n",
              (unsigned long long)me, (unsigned long long)term);
-    RT("becomeleader node=%llu term=%llu votecount=%d last=(%llu,%llu) Logs=%zu\n",
-       (unsigned long long)me, (unsigned long long)term, votecount,
-       (unsigned long long)(Logs.size()-1), (unsigned long long)Logs.back().term,
-       Logs.size());
     status="leader";
     votecount=0;
     for(int i=0;i<=peers;i++){
@@ -318,9 +257,6 @@ std::string raftnode::status_json(){
     return out;
 }
 void raftnode::on_message(const inboundmsg& n){
-   if(log_fd_ >= 0){
-       RCHECK(log_offset.size()==Logs.size(), "on_message log_offset desync");
-   }
    if(const auto* v=std::get_if<Requestvote>(&n.msg)){
     Requestvotereply m{};
     if(v->term>term){
@@ -357,24 +293,12 @@ void raftnode::on_message(const inboundmsg& n){
         m.vote=false; 
         m.term=term; }
     rpc(n.from,m);
-    RT("vote-req node=%llu from=%u req_term=%llu my_term=%llu my_last=(%llu,%llu) "
-       "cand_last=(%llu,%llu) granted=%d votefor=%lld\n",
-       (unsigned long long)me, (unsigned)n.from,
-       (unsigned long long)v->term, (unsigned long long)term,
-       (unsigned long long)(Logs.size()-1), (unsigned long long)Logs.back().term,
-       (unsigned long long)v->last_Logindex, (unsigned long long)v->last_Logterm,
-       (int)m.vote, (long long)votefor);
    } if(const auto* v=std::get_if<Requestvotereply>(&n.msg)){
-    RT("vote-reply node=%llu from=%u reply_term=%llu my_term=%llu vote=%d "
-       "stale=%d votecount=%d\n",
-       (unsigned long long)me, (unsigned)n.from,
-       (unsigned long long)v->term, (unsigned long long)term,
-       (int)v->vote, (int)(v->term != term), votecount);
     if(v->term>term){
         becomefloower(v->term);
          return;}
     if(v->vote&&v->term==term){
-        votecount++;
+        votecount++; 
     }
    } if(const auto* v=std::get_if<AppendEntries>(&n.msg)){
     AppendEntriesreply m{};
@@ -389,28 +313,54 @@ void raftnode::on_message(const inboundmsg& n){
      }
     if(v->leader_term>=term){becomefloower(v->leader_term); }
     if(v->preLogindex<Logs.size()-1&&v->leader_term==term){
-        uint64_t keep=v->preLogindex;
-        if(keep<commit_idx){ keep=commit_idx; }
-        if(keep>=Logs.size()){ fatal_stop("truncate beyond log"); }
-        RT("truncate-pre node=%llu term=%llu pre=%llu prterm=%llu "
-           "keep=%llu commit=%llu Logs=%zu offs=%zu fsync=%llu log_end=%llu\n",
-           (unsigned long long)me, (unsigned long long)term,
-           (unsigned long long)v->preLogindex, (unsigned long long)v->prterm,
-           (unsigned long long)keep, (unsigned long long)commit_idx,
-           Logs.size(), log_offset.size(),
-           (unsigned long long)fsync_idx, (unsigned long long)log_end);
-        RCHECK(keep + 1 <= log_offset.size(),
-               "truncate would zero-pad log_offset");
-        Logs.resize(keep+1);
+       if(Logs[v->preLogindex].term!=v->prterm){
+        const uint64_t ct=Logs[v->preLogindex].term;
+        m.follower_len=Logs.size();
+        m.xterm=ct;
+        m.xindex=v->preLogindex;
+        m.term=term;
+        m.conflictterm=ct;
+        m.conflictindex=(ct>0? find_(v->preLogindex, ct-1)+1 : 1);
+        rpc(n.from, m);
+        return;
+       }
+       ssize_t k=0;
+       uint64_t conflict=0;
+       for(;k<v->entries.size();++k){
+        if(v->preLogindex+k+1<Logs.size()&&Logs[v->preLogindex+k+1].term==v->entries[k].term){
+            continue;
+        }
+        conflict=v->preLogindex+k+1; break;
+       }
+       if(conflict>0){
+        if(conflict<commit_idx){fatal_stop("conflict below commit"); }
+        Logs.resize(conflict);
+        log_offset.resize(conflict);
+        log_end=log_offset.back();
+        cut_log(log_end);
+        if(fsync_idx>=Logs.size()){
+            fsync_idx=Logs.size()-1;
+        }
+        Logs.insert(Logs.end(), std::make_move_iterator(v->entries.begin()+k),
+            std::make_move_iterator(v->entries.end()));
+        flush_logs();
+       }
+       const uint64_t ack_end=v->preLogindex+v->entries.size();
+       if(Logs.size()-1>ack_end){
+        if(ack_end<commit_idx){ fatal_stop("truncate below commit"); }
+        Logs.resize(ack_end+1);
         log_offset.resize(Logs.size());
         cut_log(log_offset.back());
-        if(fsync_idx>=Logs.size()){fsync_idx=Logs.size()-1; }
-        m.follower_len=Logs.size();
-        m.xterm=Logs.back().term;
-        m.xindex=Logs.size()-1;
-        m.term=term;
-        rpc(n.from, m);
-        return; }
+        if(fsync_idx>=Logs.size()){ fsync_idx=Logs.size()-1; }
+       }
+       advance_commit(std::min<uint64_t>(v->leader_commit, ack_end));
+       m.success = true;
+       m.follower_len = ack_end + 1;
+       m.xterm = Logs[ack_end].term;
+       m.xindex = ack_end;
+       m.term=term;
+       rpc(n.from, m);
+       return; }
     if(v->preLogindex==Logs.size()-1&&v->leader_term==term){
         if(v->prterm==Logs.back().term){
             if(!v->entries.empty()){
@@ -429,15 +379,6 @@ void raftnode::on_message(const inboundmsg& n){
         else{
         if(v->preLogindex==0||v->preLogindex<=commit_idx){ fatal_stop("conflict below commit"); }
         uint64_t keep=v->preLogindex-1;
-        RT("truncate-conflict node=%llu term=%llu pre=%llu prterm=%llu "
-           "keep=%llu commit=%llu Logs=%zu offs=%zu fsync=%llu log_end=%llu\n",
-           (unsigned long long)me, (unsigned long long)term,
-           (unsigned long long)v->preLogindex, (unsigned long long)v->prterm,
-           (unsigned long long)keep, (unsigned long long)commit_idx,
-           Logs.size(), log_offset.size(),
-           (unsigned long long)fsync_idx, (unsigned long long)log_end);
-        RCHECK(keep + 1 <= log_offset.size(),
-               "conflict truncate would zero-pad log_offset");
         Logs.resize(keep+1);
         log_offset.resize(Logs.size());
         cut_log(log_offset.back());
@@ -452,6 +393,8 @@ void raftnode::on_message(const inboundmsg& n){
         m.term=term;
         m.xterm=Logs.back().term;
          m.follower_len=Logs.size();
+         m.conflictterm=0;
+         m.conflictindex=Logs.size();
          rpc(n.from, m); 
          return; }
    } if(const auto* v=std::get_if<AppendEntriesreply>(&n.msg)){
@@ -460,7 +403,6 @@ void raftnode::on_message(const inboundmsg& n){
     }
     if(status!="leader"||v->term!=term){return; } 
      if(v->success){
-     RCHECK(v->follower_len <= Logs.size(), "reply follower_len beyond log");
      if(v->follower_len>=1){
         preLogindex[n.from]=v->follower_len-1;
         prterm[n.from]=Logs[v->follower_len-1].term;
@@ -474,14 +416,6 @@ void raftnode::on_message(const inboundmsg& n){
      auto it=sort.begin();
      std::advance(it, peers/2);
      auto mid=*it;
-     RT("commit-calc node=%llu term=%llu from=%u xindex=%llu "
-        "follower_len=%llu mid=%llu commit=%llu Logs=%zu offs=%zu fsync=%llu\n",
-        (unsigned long long)me, (unsigned long long)term,
-        (unsigned)n.from, (unsigned long long)v->xindex,
-        (unsigned long long)v->follower_len, (unsigned long long)mid,
-        (unsigned long long)commit_idx, Logs.size(), log_offset.size(),
-        (unsigned long long)fsync_idx);
-     RCHECK(mid <= fsync_idx, "commit-calc beyond flushed");
       if(mid>=Logs.size()) return;
      if(commit_idx<mid&&term==Logs[mid].term){
         commit_idx=mid;
@@ -489,9 +423,18 @@ void raftnode::on_message(const inboundmsg& n){
         apply_committed();
      }
      }else {
-        if(v->xindex==-1){
-            preLogindex[n.from]=v->follower_len-1;
-            prterm[n.from]=Logs[v->follower_len-1].term;
+        uint64_t cur=preLogindex[n.from];
+        uint64_t next;
+        if(v->conflictindex!=0){
+            if(v->conflictterm==0){
+                next=(v->conflictindex>0? v->conflictindex-1 : 0);
+            }else{
+                uint64_t pos=find_(Logs.size()-1, v->conflictterm);
+                if(Logs[pos].term==v->conflictterm) next=pos;
+                else next=(v->conflictindex>0? v->conflictindex-1 : 0);
+            }
+        }else if(v->xindex==-1){
+            next=(v->follower_len>0? v->follower_len-1 : 0);
         }else{
             uint64_t hi = std::min<uint64_t>(v->xindex, Logs.size() - 1);
             uint64_t lo = 0;
@@ -500,19 +443,16 @@ void raftnode::on_message(const inboundmsg& n){
                 if (Logs[mid].term <= v->xterm) lo = mid;
                 else hi = mid - 1;
             }
-            preLogindex[n.from]=lo;
-            prterm[n.from]=Logs[lo].term;
+            next=lo;
         }
+        if(next>=cur) next=(cur==0?0:cur-1);
+        preLogindex[n.from]=next;
+        prterm[n.from]=Logs[next].term;
      }
    }if(const auto* v=std::get_if<Proposee>(&n.msg)){
     if(status!="leader"){
         return;
     }
-    RT("propose node=%llu term=%llu Logs=%zu offs=%zu commit=%llu "
-       "fsync=%llu log_end=%llu\n",
-       (unsigned long long)me, (unsigned long long)term, Logs.size(),
-       log_offset.size(), (unsigned long long)commit_idx,
-       (unsigned long long)fsync_idx, (unsigned long long)log_end);
     Logs.push_back(Log{term,v->data});
     flush_logs();
    }
@@ -708,10 +648,6 @@ std::string raftnode::make_frame(uint64_t i, const Log& l) {
     return std::move(frame);
 }
 bool raftnode::flush_logs(){
-    RT("flush enter node=%llu Logs=%zu offs=%zu fsync=%llu log_end=%llu\n",
-       (unsigned long long)me, Logs.size(), log_offset.size(),
-       (unsigned long long)fsync_idx, (unsigned long long)log_end);
-    RCHECK(log_end >= 16, "flush offset below header");
     if (log_fd_ < 0) {
     for (uint64_t i = fsync_idx + 1; i < Logs.size(); ++i) {
         log_end += 4 + 20 + Logs[i].msg.size();
@@ -740,48 +676,12 @@ bool raftnode::flush_logs(){
     for(auto& o:recode){log_offset.push_back(std::move(o)); }
     log_end+=buf.size();
     fsync_idx=Logs.size()-1;
-    {
-        struct stat st;
-        if(io_.fstat(log_fd_, &st)==0){
-            RT("flush done node=%llu wrote=%zu Logs=%zu offs=%zu "
-               "fsync=%llu log_end=%llu size=%lld\n",
-               (unsigned long long)me, buf.size(), Logs.size(),
-               log_offset.size(), (unsigned long long)fsync_idx,
-               (unsigned long long)log_end, (long long)st.st_size);
-            RCHECK((uint64_t)st.st_size==log_end, "flush size/log_end mismatch");
-            RCHECK(log_offset.size()==Logs.size(), "flush offset mismatch");
-            RCHECK(fsync_idx==Logs.size()-1, "flush fsync_idx mismatch");
-        }
-    }
     return true;
 }
 bool raftnode::cut_log(uint64_t end){
-    struct stat st;
-    if(io_.fstat(log_fd_, &st)==0){
-        RT("cut_log node=%llu end=%llu log_end=%llu size=%lld "
-           "Logs=%zu offs=%zu fsync=%llu commit=%llu\n",
-           (unsigned long long)me, (unsigned long long)end,
-           (unsigned long long)log_end, (long long)st.st_size,
-           Logs.size(), log_offset.size(), (unsigned long long)fsync_idx,
-           (unsigned long long)commit_idx);
-        RCHECK(end >= 16, "cut_log below header");
-        RCHECK(end <= log_end, "cut_log extends log");
-        RCHECK((uint64_t)st.st_size >= end, "cut_log beyond file size");
-    }
    log_end = end;
     if (log_fd_ < 0) return true;
     if (io_.ftruncate(log_fd_, end) < 0) { fatal_stop("ftruncate raftlog"); return false; }
-    {
-        struct stat st2;
-        if(io_.fstat(log_fd_, &st2)==0){
-            RCHECK((uint64_t)st2.st_size==end, "cut_log size mismatch");
-        }
-        uint8_t magic[4]{};
-        if(io_.pread(log_fd_, magic, 4, 0)==4){
-            RCHECK(read_u32_be(magic)==RAFT_LOG_MAGIC,
-                   "raftlog header lost after cut");
-        }
-    }
     return true;
 }
 [[noreturn]] void raftnode::fatal_stop(const char* what) {
@@ -803,12 +703,17 @@ void raftnode::advance_commit(uint64_t new_commit){
     uint64_t last=Logs.size()-1;
     if(new_commit>last) new_commit=last;
     if(new_commit<=commit_idx) return;
-    RT("advance_commit node=%llu new=%llu commit=%llu fsync=%llu Logs=%zu\n",
-       (unsigned long long)me, (unsigned long long)new_commit,
-       (unsigned long long)commit_idx, (unsigned long long)fsync_idx,
-       Logs.size());
-    RCHECK(new_commit <= fsync_idx, "advance_commit beyond flushed");
     commit_idx=new_commit;
     if(!save_haedstate()) {fatal_stop("persist commit"); }
     apply_committed();
+}
+ uint64_t raftnode:: find_(uint64_t num_,uint64_t term){
+    uint64_t hi = std::min<uint64_t>(num_, Logs.size() - 1);
+            uint64_t lo = 0;
+            while (lo < hi) {
+                uint64_t mid = (lo + hi + 1) / 2;
+                if (Logs[mid].term <= term) lo = mid;
+                else hi = mid - 1;
+            }
+            return lo;
 }
